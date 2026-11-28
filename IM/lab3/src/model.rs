@@ -111,20 +111,6 @@ impl Record {
     }
 }
 
-pub const MEASURES: [&str; 10] = [
-    "Выпуск, дет./ч",
-    "Поступило",
-    "Проверено",
-    "Отказов",
-    "Осталось",
-    "Доля отказов, %",
-    "Ожидание, мин",
-    "P95 ожидания, мин",
-    "Пик очереди",
-    "Загрузка, %",
-];
-pub const MEASURE_COUNT: usize = MEASURES.len();
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Metrics {
     pub arrived: usize,
@@ -139,57 +125,11 @@ pub struct Metrics {
     pub utilization: f64,
 }
 
-impl Metrics {
-    pub fn values(&self) -> [Option<f64>; MEASURE_COUNT] {
-        [
-            Some(self.throughput),
-            Some(self.arrived as f64),
-            Some(self.completed as f64),
-            Some(self.rejected as f64),
-            Some(self.remaining as f64),
-            self.refusal.map(|v| v * 100.0),
-            self.wait,
-            self.wait_p95,
-            Some(self.max_queue as f64),
-            Some(self.utilization * 100.0),
-        ]
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
     pub metrics: Metrics,
     pub records: Vec<Record>,
     pub queue: Vec<(f64, f64)>,
-}
-
-pub struct WarehouseState {
-    pub active: Option<usize>,
-    pub queue: Vec<usize>,
-}
-
-impl Run {
-    pub fn at(&self, time: f64) -> WarehouseState {
-        let mut state = WarehouseState {
-            active: None,
-            queue: Vec::new(),
-        };
-        for record in self
-            .records
-            .iter()
-            .take_while(|record| record.part.arrival <= time)
-        {
-            if record.rejected || record.finish.is_some_and(|finish| finish <= time) {
-                continue;
-            }
-            if record.start.is_some_and(|start| start <= time) {
-                state.active = Some(record.part.id);
-            } else {
-                state.queue.push(record.part.id);
-            }
-        }
-        state
-    }
 }
 
 pub fn generate(settings: Settings) -> Result<Vec<Part>, String> {
@@ -384,9 +324,6 @@ mod tests {
         );
         assert_eq!(filo.records[2].start, Some(6.0));
         assert_eq!(filo.metrics.completed, 2);
-        assert_eq!(filo.at(2.0).queue, vec![2, 3]);
-        assert_eq!(filo.at(6.0).active, Some(3));
-        assert_eq!(filo.at(8.0).active, Some(2));
     }
 
     #[test]
@@ -414,7 +351,6 @@ mod tests {
         assert_eq!(run.records[3].part.id, 4);
         assert_eq!(run.records[3].start, None);
         assert!(run.records[4].rejected);
-        assert_eq!(run.at(8.0).queue, vec![4]);
         let m = run.metrics;
         assert_eq!(m.arrived, m.completed + m.remaining + m.rejected);
         assert_eq!(m.utilization, 1.0);
