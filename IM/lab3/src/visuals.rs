@@ -30,14 +30,14 @@ pub fn theme(ctx: &egui::Context) {
     style.visuals.faint_bg_color = PANEL;
     style.visuals.override_text_color = Some(TEXT);
     style.visuals.selection.bg_fill = Color32::from_rgb(85, 63, 36);
-    style.visuals.selection.stroke = Stroke::new(1.0, AMBER);
-    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, AMBER);
+    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     style.visuals.widgets.inactive.bg_fill = PANEL;
     style.visuals.widgets.inactive.weak_bg_fill = PANEL;
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(61, 51, 37);
     style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(61, 51, 37);
-    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, AMBER);
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, AMBER);
     style.spacing.item_spacing = Vec2::new(8.0, 7.0);
     ctx.set_style(style);
 }
@@ -63,7 +63,7 @@ pub fn card() -> egui::Frame {
     egui::Frame::new()
         .inner_margin(egui::Margin::same(11))
         .fill(PANEL)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(5)
 }
 
@@ -126,7 +126,7 @@ pub fn draw_chart(ui: &mut Ui, lines: &[Line], steps: bool, x_label: &str, y_lab
     for tick in 0..=4 {
         let fraction = tick as f64 / 4.0;
         let position = point(x_scale * fraction, y_scale * fraction);
-        painter.hline(plot.x_range(), position.y, Stroke::new(1.0, BORDER));
+        painter.hline(plot.x_range(), position.y, Stroke::new(1.0_f32, BORDER));
         painter.text(
             Pos2::new(plot.left() - 7.0, position.y),
             Align2::RIGHT_CENTER,
@@ -171,7 +171,7 @@ pub fn draw_chart(ui: &mut Ui, lines: &[Line], steps: bool, x_label: &str, y_lab
             path.push(position);
         }
         if path.len() > 1 {
-            painter.add(Shape::line(path, Stroke::new(2.0, color)));
+            painter.add(Shape::line(path, Stroke::new(2.0_f32, color)));
         }
     }
 }
@@ -193,7 +193,7 @@ pub fn draw_warehouse(ui: &mut Ui, state: &WarehouseState, discipline: Disciplin
             rect,
             4,
             BACKGROUND,
-            Stroke::new(1.0, BORDER),
+            Stroke::new(1.0_f32, BORDER),
             StrokeKind::Inside,
         );
     }
