@@ -85,6 +85,21 @@ impl Settings {
         &self.channels[..self.channel_count]
     }
 
+    /// Средний множитель длительности обслуживания по постам.
+    pub fn mean_multiplier(&self) -> f64 {
+        self.posts().iter().map(|post| post.multiplier).sum::<f64>() / self.channel_count as f64
+    }
+
+    /// Средняя интенсивность обслуживания одного канала, деталей в час.
+    pub fn service_rate(&self) -> f64 {
+        60.0 / (self.mean * self.mean_multiplier())
+    }
+
+    /// Загрузка системы ρ = λ / (n · μ).
+    pub fn load(&self) -> f64 {
+        self.rate / (self.channel_count as f64 * self.service_rate())
+    }
+
     pub fn validate(self) -> Result<(), String> {
         if !self.rate.is_finite() || self.rate < 0.0 {
             return Err("Интенсивность должна быть конечным числом от нуля.".into());
@@ -157,25 +172,6 @@ impl Record {
     }
 }
 
-pub const MEASURES: [&str; 15] = [
-    "Выпуск, дет./ч",
-    "Поступило",
-    "Проверено",
-    "Отказов",
-    "Осталось",
-    "Доля отказов, %",
-    "Ожидание, мин",
-    "P95 ожидания, мин",
-    "Пик очереди",
-    "Средняя загрузка, %",
-    "Фактический вход, дет./ч",
-    "Интервал входа, мин",
-    "CV интервалов входа",
-    "Интервал выхода, мин",
-    "CV интервалов выхода",
-];
-pub const MEASURE_COUNT: usize = MEASURES.len();
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Metrics {
     pub arrived: usize,
@@ -193,28 +189,6 @@ pub struct Metrics {
     pub output_stats: Sample,
 }
 
-impl Metrics {
-    pub fn values(&self) -> [Option<f64>; MEASURE_COUNT] {
-        [
-            Some(self.throughput),
-            Some(self.arrived as f64),
-            Some(self.completed as f64),
-            Some(self.rejected as f64),
-            Some(self.remaining as f64),
-            self.refusal.map(|v| v * 100.0),
-            self.wait,
-            self.wait_p95,
-            Some(self.max_queue as f64),
-            Some(self.utilization * 100.0),
-            Some(self.input_rate),
-            self.input_stats.mean,
-            self.input_stats.cv,
-            self.output_stats.mean,
-            self.output_stats.cv,
-        ]
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
     pub metrics: Metrics,
@@ -222,36 +196,6 @@ pub struct Run {
     pub queue: Vec<(f64, f64)>,
     pub departures: Vec<f64>,
     pub channels: Vec<ChannelStats>,
-}
-
-pub struct WarehouseState {
-    pub active: Vec<Option<usize>>,
-    pub queue: Vec<usize>,
-}
-
-impl Run {
-    pub fn at(&self, time: f64) -> WarehouseState {
-        let mut state = WarehouseState {
-            active: vec![None; self.channels.len()],
-            queue: Vec::new(),
-        };
-        for record in self
-            .records
-            .iter()
-            .take_while(|record| record.part.arrival <= time)
-        {
-            if record.rejected || record.finish.is_some_and(|finish| finish <= time) {
-                continue;
-            }
-            if record.start.is_some_and(|start| start <= time) {
-                state.active[record.channel.expect("started record has a channel") - 1] =
-                    Some(record.part.id);
-            } else {
-                state.queue.push(record.part.id);
-            }
-        }
-        state
-    }
 }
 
 pub fn generate(settings: Settings) -> Result<Vec<Part>, String> {
@@ -492,19 +436,6 @@ pub struct ChannelStats {
     pub output: Sample,
 }
 
-impl ChannelStats {
-    pub fn values(&self) -> [Option<f64>; 6] {
-        [
-            Some(self.throughput),
-            Some(self.utilization * 100.0),
-            self.service.mean,
-            self.service.cv,
-            self.output.mean,
-            self.output.cv,
-        ]
-    }
-}
-
 fn describe(values: impl Iterator<Item = f64>) -> Sample {
     let mut count = 0;
     let mut mean = 0.0;
@@ -635,9 +566,6 @@ mod tests {
         );
         assert_eq!(filo.records[2].start, Some(6.0));
         assert_eq!(filo.metrics.completed, 2);
-        assert_eq!(filo.at(2.0).queue, vec![2, 3]);
-        assert_eq!(filo.at(6.0).active, vec![Some(3)]);
-        assert_eq!(filo.at(8.0).active, vec![Some(2)]);
     }
 
     #[test]
@@ -665,7 +593,6 @@ mod tests {
         assert_eq!(run.records[3].part.id, 4);
         assert_eq!(run.records[3].start, None);
         assert!(run.records[4].rejected);
-        assert_eq!(run.at(8.0).queue, vec![4]);
         let m = run.metrics;
         assert_eq!(m.arrived, m.completed + m.remaining + m.rejected);
         assert_eq!(m.utilization, 1.0);
@@ -720,8 +647,6 @@ mod tests {
             part(6, 4.0, 1.0),
         ];
         let run = simulate(&parts, settings, true);
-        assert_eq!(run.at(4.0).active, vec![Some(3), Some(4)]);
-        assert_eq!(run.at(4.0).queue, vec![5]);
         assert!(run.records[5].rejected);
         assert_eq!(run.departures, vec![4.0, 4.0, 6.0, 7.0, 8.0]);
         assert_eq!(run.channels[0].completed, 3);

@@ -1,15 +1,13 @@
 use crate::{
-    experiment::{export_csv, export_events, run_series, Experiment, Summary},
     model::{
         generate, intensity_steps, simulate, Channel, Discipline, Duration, Flow, Run, Settings,
-        MAX_CHANNELS, MEASURES,
+        MAX_CHANNELS,
     },
-    visuals::{
-        self, card, display, draw_chart, draw_warehouse, format_number, primary, Line, AMBER, MUTED,
-    },
+    visuals::{self, card, display, draw_chart, format_number, primary, Line, AMBER, MUTED},
 };
 use eframe::egui::{self, Color32, RichText, Ui};
 use std::{
+    ops::RangeInclusive,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
 };
@@ -18,14 +16,6 @@ use std::{
 enum Page {
     Run,
     Flows,
-    Series,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Moment {
-    Arrival,
-    Start,
-    Finish,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -36,19 +26,17 @@ enum FlowView {
 }
 
 enum Message {
-    Progress(usize, usize),
     Run(Run, Settings),
-    Series(Vec<Summary>),
     Error(String),
 }
 
 struct Form {
-    rate: String,
-    shift: String,
-    capacity: String,
-    mean: String,
-    bucket: String,
-    seed: String,
+    rate: f64,
+    shift: f64,
+    capacity: usize,
+    mean: f64,
+    bucket: f64,
+    seed: u64,
     flow: Flow,
     duration: Duration,
     discipline: Discipline,
@@ -56,37 +44,32 @@ struct Form {
 }
 
 struct PostForm {
-    multiplier: String,
+    multiplier: f64,
     mode: Option<Duration>,
 }
 
 impl Form {
-    fn read(&self, rate: f64) -> Result<Settings, String> {
+    fn settings(&self) -> Settings {
         let mut channels = [Channel::DEFAULT; MAX_CHANNELS];
-        for (index, (channel, form)) in channels.iter_mut().zip(&self.posts).enumerate() {
+        for (channel, post) in channels.iter_mut().zip(&self.posts) {
             *channel = Channel {
-                multiplier: parse_number(
-                    &form.multiplier,
-                    &format!("Множитель поста №{}", index + 1),
-                )?,
-                mode: form.mode,
+                multiplier: post.multiplier,
+                mode: post.mode,
             };
         }
-        let settings = Settings {
-            rate,
-            shift: parse_number(&self.shift, "Смена")?,
-            capacity: parse_integer(&self.capacity, "Мест в очереди")?,
-            mean: parse_number(&self.mean, "Среднее время проверки")?,
-            bucket: parse_number(&self.bucket, "Шаг графика")?,
-            seed: parse_integer(&self.seed, "Зерно")?,
+        Settings {
+            rate: self.rate,
+            shift: self.shift,
+            capacity: self.capacity,
+            mean: self.mean,
+            bucket: self.bucket,
+            seed: self.seed,
             flow: self.flow,
             duration: self.duration,
             discipline: self.discipline,
             channel_count: self.posts.len(),
             channels,
-        };
-        settings.validate()?;
-        Ok(settings)
+        }
     }
 }
 
@@ -94,22 +77,22 @@ impl Default for Form {
     fn default() -> Self {
         let base = Settings::default();
         Self {
-            rate: "22".into(),
-            shift: format_number(base.shift),
-            capacity: base.capacity.to_string(),
-            mean: format_number(base.mean),
-            bucket: format_number(base.bucket),
-            seed: base.seed.to_string(),
+            rate: base.rate,
+            shift: base.shift,
+            capacity: base.capacity,
+            mean: base.mean,
+            bucket: base.bucket,
+            seed: base.seed,
             flow: base.flow,
             duration: base.duration,
             discipline: base.discipline,
             posts: vec![
                 PostForm {
-                    multiplier: "1".into(),
+                    multiplier: 1.0,
                     mode: None,
                 },
                 PostForm {
-                    multiplier: "1,3".into(),
+                    multiplier: 1.3,
                     mode: None,
                 },
             ],
@@ -124,16 +107,7 @@ pub struct WarehouseApp {
     queue_plot: Vec<Line>,
     flow_plot: Vec<Line>,
     flow_view: FlowView,
-    summary: Vec<Summary>,
-    summary_plot: Vec<Line>,
-    focus: Option<usize>,
-    moment: Moment,
-    rates: String,
-    repeats: String,
-    flows: [bool; Flow::ALL.len()],
-    durations: [bool; Duration::ALL.len()],
     receiver: Option<Receiver<Message>>,
-    progress: f32,
     status: String,
     error: bool,
 }
@@ -147,16 +121,7 @@ impl Default for WarehouseApp {
             queue_plot: Vec::new(),
             flow_plot: Vec::new(),
             flow_view: FlowView::Total,
-            summary: Vec::new(),
-            summary_plot: Vec::new(),
-            focus: None,
-            moment: Moment::Arrival,
-            rates: "6\n12\n18\n24\n30\n36\n42".into(),
-            repeats: "20".into(),
-            flows: [true, true, false],
-            durations: [true, true, false],
             receiver: None,
-            progress: 0.0,
             status: "Готово к запуску".into(),
             error: false,
         }
@@ -178,21 +143,17 @@ impl WarehouseApp {
         &mut self,
         context: &egui::Context,
         name: &'static str,
-        work: impl FnOnce(&dyn Fn(Message)) -> Message + Send + 'static,
+        work: impl FnOnce() -> Message + Send + 'static,
     ) {
         let ctx = context.clone();
         let (sender, receiver) = mpsc::channel();
         let result = thread::Builder::new().name(name.into()).spawn(move || {
-            let send = |message| {
-                let _ = sender.send(message);
-                ctx.request_repaint();
-            };
-            send(work(&send));
+            let _ = sender.send(work());
+            ctx.request_repaint();
         });
         match result {
             Ok(_) => {
                 self.receiver = Some(receiver);
-                self.progress = 0.0;
                 self.status("Выполняется расчёт…", false);
             }
             Err(error) => self.status(format!("Не удалось запустить расчёт. {error}"), true),
@@ -200,16 +161,12 @@ impl WarehouseApp {
     }
 
     fn start_run(&mut self, ctx: &egui::Context) {
-        let settings =
-            parse_number(&self.form.rate, "Интенсивность").and_then(|rate| self.form.read(rate));
-        let settings = match settings {
-            Ok(settings) => settings,
-            Err(error) => {
-                self.status(error, true);
-                return;
-            }
-        };
-        self.launch(ctx, "one simulated shift", move |_| {
+        let settings = self.form.settings();
+        if let Err(error) = settings.validate() {
+            self.status(error, true);
+            return;
+        }
+        self.launch(ctx, "one simulated shift", move || {
             match generate(settings) {
                 Ok(parts) => Message::Run(simulate(&parts, settings, true), settings),
                 Err(error) => Message::Error(error),
@@ -217,65 +174,9 @@ impl WarehouseApp {
         });
     }
 
-    fn read_series(&self) -> Result<Experiment, String> {
-        let settings = self.form.read(0.0)?;
-        let mut rates = self
-            .rates
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| parse_number(line, "Интенсивность серии"))
-            .collect::<Result<Vec<_>, _>>()?;
-        rates.sort_by(f64::total_cmp);
-        rates.dedup();
-        let experiment = Experiment {
-            settings,
-            rates,
-            repeats: parse_integer(&self.repeats, "Повторов")?,
-            flows: Flow::ALL
-                .iter()
-                .copied()
-                .zip(self.flows)
-                .filter_map(|(flow, enabled)| enabled.then_some(flow))
-                .collect(),
-            durations: Duration::ALL
-                .iter()
-                .copied()
-                .zip(self.durations)
-                .filter_map(|(duration, enabled)| enabled.then_some(duration))
-                .collect(),
-        };
-        experiment.validate()?;
-        Ok(experiment)
-    }
-
-    fn start_series(&mut self, ctx: &egui::Context) {
-        match self.read_series() {
-            Ok(experiment) => {
-                self.launch(
-                    ctx,
-                    "paired warehouse experiment",
-                    move |send| match run_series(experiment, |done, total| {
-                        send(Message::Progress(done, total))
-                    }) {
-                        Ok(rows) => Message::Series(rows),
-                        Err(error) => Message::Error(error),
-                    },
-                )
-            }
-            Err(error) => self.status(error, true),
-        }
-    }
-
     fn poll(&mut self) {
         while let Some(receiver) = self.receiver.as_ref() {
             match receiver.try_recv() {
-                Ok(Message::Progress(done, total)) => {
-                    self.progress = done as f32 / total as f32;
-                    self.status(
-                        format!("Наборов деталей рассчитано: {done} из {total}"),
-                        false,
-                    );
-                }
                 Ok(Message::Run(mut run, settings)) => {
                     self.queue_plot = vec![Line {
                         label: String::new(),
@@ -291,17 +192,6 @@ impl WarehouseApp {
                         false,
                     );
                     self.run = Some((run, settings));
-                    self.focus = None;
-                    self.moment = Moment::Arrival;
-                    self.receiver = None;
-                }
-                Ok(Message::Series(rows)) => {
-                    self.summary_plot = series_lines(&rows);
-                    self.status(
-                        format!("Серия завершена · {} строк результатов", rows.len()),
-                        false,
-                    );
-                    self.summary = rows;
                     self.receiver = None;
                 }
                 Ok(Message::Error(error)) => {
@@ -320,7 +210,7 @@ impl WarehouseApp {
     fn sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("settings")
             .resizable(false)
-            .exact_width(258.0)
+            .exact_width(298.0)
             .frame(
                 egui::Frame::new()
                     .fill(visuals::PANEL)
@@ -328,231 +218,431 @@ impl WarehouseApp {
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("Параметры склада");
+                    ui.heading("Параметры системы");
+                    ui.label(
+                        RichText::new(
+                            "Многоканальная СМО с очередью: до 12 постов и общая очередь.",
+                        )
+                        .small()
+                        .color(MUTED),
+                    );
                     ui.separator();
                     ui.add_enabled_ui(self.receiver.is_none(), |ui| {
-                        edit(ui, "Смена, мин", &mut self.form.shift);
-                        edit(ui, "Мест в очереди", &mut self.form.capacity);
-                        edit(ui, "Средняя проверка, мин", &mut self.form.mean);
-                        edit(ui, "Зерно генератора", &mut self.form.seed);
-                        edit(ui, "Шаг графика, мин", &mut self.form.bucket);
-                        if self.page == Page::Run {
-                            ui.add_space(6.0);
-                            ui.separator();
-                            ui.label(RichText::new("Один прогон").strong());
-                            edit(ui, "Интенсивность, деталей/ч", &mut self.form.rate);
-                            ui.label(RichText::new("Входной поток").color(MUTED));
-                            pick(ui, "flow", &mut self.form.flow, Flow::ALL, Flow::label);
-                            ui.label(RichText::new("Длительность проверки").color(MUTED));
-                            pick(
-                                ui,
-                                "duration",
-                                &mut self.form.duration,
-                                Duration::ALL,
-                                Duration::label,
-                            );
-                            ui.label(RichText::new("Очередь").color(MUTED));
-                            pick(
-                                ui,
-                                "discipline",
-                                &mut self.form.discipline,
-                                Discipline::ALL,
-                                Discipline::label,
-                            );
-                            ui.add_space(9.0);
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 34.0],
-                                    primary("Запустить прогон"),
-                                )
-                                .clicked()
-                            {
-                                self.start_run(ctx);
-                            }
+                        ui.label(RichText::new("Условия эксперимента").strong());
+                        slider_f64(
+                            ui,
+                            "Длительность смены",
+                            &mut self.form.shift,
+                            30.0..=1440.0,
+                            " мин",
+                            0,
+                        );
+                        slider_u64(ui, "Зерно генератора", &mut self.form.seed, 0..=9999);
+                        slider_f64(
+                            ui,
+                            "Шаг графика",
+                            &mut self.form.bucket,
+                            1.0..=120.0,
+                            " мин",
+                            0,
+                        );
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.label(RichText::new("Входной поток").strong());
+                        slider_f64(
+                            ui,
+                            "Интенсивность λ",
+                            &mut self.form.rate,
+                            0.0..=60.0,
+                            " дет./ч",
+                            1,
+                        );
+                        ui.label(RichText::new("Статистика входного потока").color(MUTED));
+                        pick(ui, "flow", &mut self.form.flow, Flow::ALL, Flow::label);
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.label(RichText::new("Поток обслуживания").strong());
+                        slider_f64(
+                            ui,
+                            "Среднее время обслуживания",
+                            &mut self.form.mean,
+                            0.5..=30.0,
+                            " мин",
+                            1,
+                        );
+                        let settings = self.form.settings();
+                        ui.label(
+                            RichText::new(format!(
+                                "Интенсивность обслуживания μ = {} дет./ч",
+                                format_number(settings.service_rate())
+                            ))
+                            .small()
+                            .color(MUTED),
+                        );
+                        ui.label(RichText::new("Распределение длительности").color(MUTED));
+                        pick(
+                            ui,
+                            "duration",
+                            &mut self.form.duration,
+                            Duration::ALL,
+                            Duration::label,
+                        );
+                        ui.label(RichText::new("Число каналов обслуживания n").color(MUTED));
+                        let mut channels = self.form.posts.len();
+                        if ui
+                            .add(egui::Slider::new(&mut channels, 1..=MAX_CHANNELS))
+                            .changed()
+                        {
+                            self.form.posts.resize_with(channels, PostForm::default);
                         }
-                        self.post_settings(ui);
+                        ui.add_space(2.0);
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.label(RichText::new("Очередь").strong());
+                        slider_usize(ui, "Вместимость очереди", &mut self.form.capacity, 0..=50);
+                        ui.label(RichText::new("Порядок обслуживания очереди").color(MUTED));
+                        pick(
+                            ui,
+                            "discipline",
+                            &mut self.form.discipline,
+                            Discipline::ALL,
+                            Discipline::label,
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Загрузка ρ = λ/(nμ) = {}",
+                                format_number(self.form.settings().load())
+                            ))
+                            .small()
+                            .color(MUTED),
+                        );
+
+                        egui::CollapsingHeader::new("Настройка постов")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                for (index, post) in self.form.posts.iter_mut().enumerate() {
+                                    ui.push_id(index, |ui| {
+                                        slider_f64(
+                                            ui,
+                                            &format!("Пост №{} · множитель", index + 1),
+                                            &mut post.multiplier,
+                                            0.5..=3.0,
+                                            "×",
+                                            2,
+                                        );
+                                        egui::ComboBox::from_id_salt("post-mode")
+                                            .selected_text(
+                                                post.mode.map_or("Общий", Duration::label),
+                                            )
+                                            .width(177.0)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(&mut post.mode, None, "Общий");
+                                                for &mode in Duration::ALL {
+                                                    ui.selectable_value(
+                                                        &mut post.mode,
+                                                        Some(mode),
+                                                        mode.label(),
+                                                    );
+                                                }
+                                            });
+                                        ui.add_space(3.0);
+                                    });
+                                }
+                            });
+
+                        ui.add_space(9.0);
+                        if ui
+                            .add_sized([ui.available_width(), 34.0], primary("Запустить прогон"))
+                            .clicked()
+                        {
+                            self.start_run(ctx);
+                        }
                     });
                 });
             });
-    }
-
-    fn post_settings(&mut self, ui: &mut Ui) {
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Постов").strong());
-            let mut count = self.form.posts.len();
-            if ui
-                .add(egui::DragValue::new(&mut count).range(1..=MAX_CHANNELS))
-                .changed()
-            {
-                self.form.posts.resize_with(count, || PostForm {
-                    multiplier: "1".into(),
-                    mode: None,
-                });
-            }
-        });
-        for (index, post) in self.form.posts.iter_mut().enumerate() {
-            ui.push_id(index, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(format!("№{}", index + 1));
-                    ui.add(egui::TextEdit::singleline(&mut post.multiplier).desired_width(40.0))
-                        .on_hover_text("Множитель базового времени проверки");
-                    egui::ComboBox::from_id_salt("post-mode")
-                        .selected_text(post.mode.map_or("Общий", Duration::label))
-                        .width(112.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut post.mode, None, "Общий");
-                            for &mode in Duration::ALL {
-                                ui.selectable_value(&mut post.mode, Some(mode), mode.label());
-                            }
-                        });
-                });
-            });
-        }
     }
 
     fn run_page(&mut self, ui: &mut Ui) {
         let Some((run, settings)) = &self.run else {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.heading("Состояние постов");
-                ui.label(RichText::new("Запустите прогон в панели справа.").color(MUTED));
+                ui.heading("Смена ещё не рассчитана");
+                ui.label(
+                    RichText::new("Настройте параметры справа и нажмите «Запустить прогон».")
+                        .color(MUTED),
+                );
             });
             return;
         };
-        ui.label(
-            RichText::new(format!(
-                "{} · {} · {} мин · {} дет./ч · постов {}",
-                settings.discipline.label(),
-                settings.flow.label().to_lowercase(),
-                format_number(settings.shift),
-                format_number(settings.rate),
-                settings.channel_count,
-            ))
-            .color(MUTED),
-        );
-        let values = run.metrics.values();
-        for (headings, values) in MEASURES[..10].chunks(5).zip(values.chunks(5)) {
-            ui.columns(5, |columns| {
-                for ((column, heading), &value) in columns.iter_mut().zip(headings).zip(values) {
-                    card().show(column, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new(*heading).small().color(MUTED));
-                        ui.label(
-                            RichText::new(display(value))
-                                .monospace()
-                                .size(18.0)
-                                .color(AMBER),
-                        );
-                    });
-                }
-            });
-        }
-        let mut selected_time = settings.shift;
+        let service_rate = settings.service_rate();
+        let load = settings.load();
         card().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("Состояние постов");
-                if ui
-                    .selectable_label(self.focus.is_none(), "Конец смены")
-                    .clicked()
-                {
-                    self.focus = None;
-                }
-                if let Some(index) = self.focus {
-                    let record = &run.records[index];
-                    ui.label(format!("Деталь №{}", record.part.id));
-                    ui.selectable_value(&mut self.moment, Moment::Arrival, "Приход");
-                    ui.add_enabled_ui(record.start.is_some(), |ui| {
-                        ui.selectable_value(&mut self.moment, Moment::Start, "Начало");
-                    });
-                    ui.add_enabled_ui(record.finish.is_some(), |ui| {
-                        ui.selectable_value(&mut self.moment, Moment::Finish, "Конец");
-                    });
-                    selected_time = match self.moment {
-                        Moment::Arrival => record.part.arrival,
-                        Moment::Start => record.start.unwrap_or(record.part.arrival),
-                        Moment::Finish => record.finish.unwrap_or(record.part.arrival),
-                    };
-                }
-                ui.label(
-                    RichText::new(format!("t = {} мин", format_number(selected_time))).color(AMBER),
-                );
-            });
-            draw_warehouse(ui, &run.at(selected_time), settings.discipline);
+            ui.set_width(ui.available_width());
+            ui.heading("Многоканальная СМО с очередью");
+            ui.label(
+                RichText::new(
+                    "Пропускная способность зависит от интенсивности и статистики входного потока, потока обслуживания, числа каналов и порядка обслуживания очереди.",
+                )
+                .color(MUTED),
+            );
+            egui::Grid::new("model_summary")
+                .num_columns(2)
+                .striped(true)
+                .spacing([18.0, 5.0])
+                .show(ui, |ui| {
+                    summary_row(
+                        ui,
+                        "Число каналов обслуживания n",
+                        settings.channel_count.to_string(),
+                    );
+                    summary_row(
+                        ui,
+                        "Интенсивность входного потока λ",
+                        format!("{} дет./ч", format_number(settings.rate)),
+                    );
+                    summary_row(ui, "Статистика входного потока", settings.flow.label());
+                    summary_row(
+                        ui,
+                        "Поток обслуживания",
+                        format!(
+                            "{}, среднее {} мин",
+                            settings.duration.label().to_lowercase(),
+                            format_number(settings.mean)
+                        ),
+                    );
+                    summary_row(
+                        ui,
+                        "Интенсивность обслуживания μ",
+                        format!("{} дет./ч в среднем", format_number(service_rate)),
+                    );
+                    summary_row(
+                        ui,
+                        "Порядок обслуживания очереди",
+                        settings.discipline.label(),
+                    );
+                    summary_row(
+                        ui,
+                        "Вместимость очереди",
+                        format!("{} мест", settings.capacity),
+                    );
+                    summary_row(ui, "Загрузка ρ = λ/(nμ)", format_number(load));
+                    summary_row(
+                        ui,
+                        "Длительность смены",
+                        format!("{} мин", format_number(settings.shift)),
+                    );
+                });
         });
+
+        let metrics = &run.metrics;
+        let refusal = metrics.refusal.map(|value| value * 100.0);
+        let utilization = metrics.utilization * 100.0;
+
         card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Пропускная способность системы")
+                    .small()
+                    .color(MUTED),
+            );
+            ui.label(
+                RichText::new(format!("{} дет./ч", format_number(metrics.throughput)))
+                    .monospace()
+                    .size(28.0)
+                    .color(AMBER),
+            );
+            ui.label(
+                RichText::new(
+                    "Фактический выпуск за смену при заданных входном потоке, потоке обслуживания, числе каналов и порядке очереди.",
+                )
+                .small()
+                .color(MUTED),
+            );
+        });
+
+        ui.add_space(4.0);
+        ui.heading("Итоги смены");
+        ui.label(
+            RichText::new("Сколько деталей прошло через посты и что с ними произошло.")
+                .color(MUTED),
+        );
+        ui.columns(4, |columns| {
+            stat_card(
+                &mut columns[0],
+                "Поступило",
+                metrics.arrived.to_string(),
+                "деталей пришло на контроль",
+            );
+            stat_card(
+                &mut columns[1],
+                "Проверено",
+                metrics.completed.to_string(),
+                "деталей прошли контроль",
+            );
+            stat_card(
+                &mut columns[2],
+                "Отказов",
+                metrics.rejected.to_string(),
+                "не поместились в очередь",
+            );
+            stat_card(
+                &mut columns[3],
+                "Осталось",
+                metrics.remaining.to_string(),
+                "ждут проверки к концу смены",
+            );
+        });
+
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(format!(
+                    "Баланс: поступило {} = проверено {} + отказы {} + осталось {}",
+                    metrics.arrived, metrics.completed, metrics.rejected, metrics.remaining
+                ))
+                .color(MUTED),
+            );
+            if metrics.arrived > 0 {
+                ui.add(
+                    egui::ProgressBar::new(metrics.completed as f32 / metrics.arrived as f32).text(
+                        format!(
+                            "Проверено {} из {} деталей",
+                            metrics.completed, metrics.arrived
+                        ),
+                    ),
+                );
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.heading("Очередь и ожидание");
+        ui.label(
+            RichText::new("Как общая очередь и загрузка постов влияют на ожидание.").color(MUTED),
+        );
+        ui.columns(3, |columns| {
+            stat_card(
+                &mut columns[0],
+                "Доля отказов, %",
+                display(refusal),
+                "доля отказов среди поступивших",
+            );
+            stat_card(
+                &mut columns[1],
+                "Среднее ожидание, мин",
+                display(metrics.wait),
+                "от прихода до начала проверки",
+            );
+            stat_card(
+                &mut columns[2],
+                "P95 ожидания, мин",
+                display(metrics.wait_p95),
+                "95% деталей ждали не дольше",
+            );
+        });
+        ui.columns(2, |columns| {
+            stat_card(
+                &mut columns[0],
+                "Пик очереди, деталей",
+                metrics.max_queue.to_string(),
+                "максимум одновременно в очереди",
+            );
+            stat_card(
+                &mut columns[1],
+                "Средняя загрузка постов, %",
+                display(Some(utilization)),
+                "доля времени смены, когда посты заняты",
+            );
+        });
+
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Очередь в течение смены");
+            ui.label(
+                RichText::new("Ступень показывает, сколько деталей ждут проверки в этот момент.")
+                    .color(MUTED),
+            );
             draw_chart(
                 ui,
                 &self.queue_plot,
                 true,
                 "Время смены, мин",
                 "Деталей в очереди",
-            )
+            );
         });
+
         ui.horizontal_wrapped(|ui| {
             ui.heading("Журнал деталей");
             ui.label(
-                RichText::new("Нажмите номер детали, чтобы увидеть посты в момент события.")
-                    .color(MUTED),
+                RichText::new(
+                    "Для каждой детали: время прихода, ожидания, начала и конца проверки.",
+                )
+                .color(MUTED),
             );
         });
-        let widths = [58.0, 73.0, 73.0, 73.0, 51.0, 75.0, 78.0];
-        ui.horizontal(|ui| {
-            for (heading, width) in [
-                "Деталь",
-                "Приход, мин",
-                "Начало, мин",
-                "Конец, мин",
-                "Пост",
-                "Время, мин",
-                "Статус",
-            ]
-            .into_iter()
-            .zip(widths)
-            {
-                ui.add_sized(
-                    [width, 20.0],
-                    egui::Label::new(RichText::new(heading).color(MUTED)).truncate(),
-                );
-            }
-        });
-        egui::ScrollArea::vertical()
-            .id_salt("journal")
-            .max_height(220.0)
-            .show_rows(ui, 23.0, run.records.len(), |ui, range| {
-                for index in range {
-                    let record = &run.records[index];
-                    ui.horizontal(|ui| {
-                        let button = egui::Button::new(format!("#{}", record.part.id))
-                            .selected(self.focus == Some(index));
-                        if ui.add_sized([widths[0], 23.0], button).clicked() {
-                            self.focus = Some(index);
-                            self.moment = Moment::Arrival;
-                        }
-                        for (column, value) in [
-                            format_number(record.part.arrival),
-                            record.start.map_or_else(|| "—".into(), format_number),
-                            record.finish.map_or_else(|| "—".into(), format_number),
-                            record
-                                .channel
-                                .map_or_else(|| "—".into(), |post| post.to_string()),
-                            record.service.map_or_else(|| "—".into(), format_number),
-                            record.status().into(),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            ui.add_sized(
-                                [widths[column + 1], 23.0],
-                                egui::Label::new(value).truncate(),
-                            );
-                        }
-                    });
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let widths = [58.0, 72.0, 78.0, 72.0, 72.0, 50.0, 68.0, 88.0];
+            ui.horizontal(|ui| {
+                for (heading, width) in [
+                    "Деталь",
+                    "Приход, мин",
+                    "Ожидание, мин",
+                    "Начало, мин",
+                    "Конец, мин",
+                    "Пост",
+                    "Время, мин",
+                    "Статус",
+                ]
+                .into_iter()
+                .zip(widths)
+                {
+                    ui.add_sized(
+                        [width, 20.0],
+                        egui::Label::new(RichText::new(heading).color(MUTED)).truncate(),
+                    );
                 }
             });
-        if run.records.is_empty() {
-            ui.label(RichText::new("За смену детали не поступили.").color(MUTED));
-        }
+            egui::ScrollArea::vertical()
+                .id_salt("journal")
+                .max_height(240.0)
+                .show_rows(ui, 23.0, run.records.len(), |ui, range| {
+                    for index in range {
+                        let record = &run.records[index];
+                        let wait = record.start.map(|start| start - record.part.arrival);
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [widths[0], 23.0],
+                                egui::Label::new(format!("#{}", record.part.id)),
+                            );
+                            for (column, value) in [
+                                format_number(record.part.arrival),
+                                wait.map_or_else(|| "—".into(), format_number),
+                                record.start.map_or_else(|| "—".into(), format_number),
+                                record.finish.map_or_else(|| "—".into(), format_number),
+                                record
+                                    .channel
+                                    .map_or_else(|| "—".into(), |post| post.to_string()),
+                                record.service.map_or_else(|| "—".into(), format_number),
+                                record.status().into(),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                ui.add_sized(
+                                    [widths[column + 1], 23.0],
+                                    egui::Label::new(value).truncate(),
+                                );
+                            }
+                        });
+                    }
+                });
+            if run.records.is_empty() {
+                ui.label(RichText::new("За смену детали не поступили.").color(MUTED));
+            }
+        });
     }
 
     fn flows_page(&mut self, ui: &mut Ui) {
@@ -563,9 +653,10 @@ impl WarehouseApp {
         ui.heading("Входной и выходной потоки");
         ui.label(
             RichText::new(format!(
-                "Окно графика — {} мин · {}",
+                "Окно графика — {} мин · {} · {} каналов",
                 format_number(settings.bucket),
-                settings.discipline.label()
+                settings.discipline.label(),
+                settings.channel_count
             ))
             .color(MUTED),
         );
@@ -575,7 +666,6 @@ impl WarehouseApp {
             FlowView::ChannelOutput(post) => format!("Интенсивность выхода поста №{post}"),
             FlowView::ChannelTimes(post) => format!("Длительность проверок поста №{post}"),
         };
-        let mut save_events = false;
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("flow view")
                 .selected_text(caption)
@@ -594,7 +684,6 @@ impl WarehouseApp {
                         );
                     }
                 });
-            save_events = ui.button("CSV журнала").clicked();
         });
         if previous != self.flow_view {
             self.flow_plot = flow_lines(run, *settings, self.flow_view);
@@ -696,124 +785,6 @@ impl WarehouseApp {
                         }
                     });
             });
-        if save_events {
-            let file = rfd::FileDialog::new()
-                .set_title("Экспорт журнала")
-                .set_file_name("sklad-events.csv")
-                .add_filter("CSV", &["csv"])
-                .save_file();
-            if let Some(file) = file {
-                match export_events(&file, run) {
-                    Ok(()) => self.status(format!("CSV сохранён · {}", file.display()), false),
-                    Err(error) => self.status(format!("Не удалось сохранить CSV. {error}"), true),
-                }
-            }
-        }
-    }
-
-    fn series_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        card().show(ui, |ui| {
-            ui.heading("Условия сравнения");
-            ui.add_enabled_ui(self.receiver.is_none(), |ui| {
-                ui.columns(3, |columns| {
-                    columns[0].label(RichText::new("Интенсивности, дет./ч").color(MUTED));
-                    columns[0].add(
-                        egui::TextEdit::multiline(&mut self.rates)
-                            .desired_rows(4)
-                            .desired_width(115.0)
-                            .hint_text("По одной на строку"),
-                    );
-                    columns[1].label(RichText::new("Входные потоки").color(MUTED));
-                    for (&flow, selected) in Flow::ALL.iter().zip(self.flows.iter_mut()) {
-                        columns[1].checkbox(selected, flow.label());
-                    }
-                    columns[2].label(RichText::new("Длительность").color(MUTED));
-                    for (&duration, selected) in Duration::ALL.iter().zip(self.durations.iter_mut())
-                    {
-                        columns[2].checkbox(selected, duration.label());
-                    }
-                    edit(&mut columns[2], "Повторов", &mut self.repeats);
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add(primary("Сравнить FIFO и FILO")).clicked() {
-                        self.start_series(ctx);
-                    }
-                    if ui
-                        .add_enabled(!self.summary.is_empty(), egui::Button::new("Экспорт CSV"))
-                        .clicked()
-                    {
-                        self.save();
-                    }
-                });
-            });
-        });
-        card().show(ui, |ui| {
-            draw_chart(
-                ui,
-                &self.summary_plot,
-                false,
-                "Интенсивность, дет./ч",
-                "Выпуск, дет./ч",
-            )
-        });
-        if self.summary.is_empty() {
-            return;
-        }
-        ui.heading("Результаты по повторам");
-        egui::ScrollArea::both()
-            .id_salt("summary")
-            .max_height(340.0)
-            .show(ui, |ui| {
-                egui::Grid::new("summary table")
-                    .striped(true)
-                    .min_col_width(68.0)
-                    .spacing([14.0, 6.0])
-                    .show(ui, |ui| {
-                        for heading in ["Дет./ч", "Поток", "Длительность", "Очередь", "Повторов"]
-                            .into_iter()
-                            .chain(MEASURES)
-                            .chain(["Ст. откл. выпуска", "Выпуск по постам, дет./ч"])
-                        {
-                            ui.label(RichText::new(heading).color(AMBER));
-                        }
-                        ui.end_row();
-                        for row in &self.summary {
-                            let settings = row.settings;
-                            ui.label(format_number(settings.rate));
-                            ui.label(settings.flow.label());
-                            ui.label(settings.duration.label());
-                            ui.label(settings.discipline.label());
-                            ui.label(row.repeats.to_string());
-                            for value in row.averages.into_iter().chain([row.throughput_sd]) {
-                                ui.label(display(value));
-                            }
-                            let rates: Vec<_> = row
-                                .channels
-                                .iter()
-                                .enumerate()
-                                .map(|(index, values)| {
-                                    format!("{}: {}", index + 1, display(values[0]))
-                                })
-                                .collect();
-                            ui.label(rates.join("  |  "));
-                            ui.end_row();
-                        }
-                    });
-            });
-    }
-
-    fn save(&mut self) {
-        let file = rfd::FileDialog::new()
-            .set_title("Экспорт результатов")
-            .set_file_name("sklad.csv")
-            .add_filter("CSV", &["csv"])
-            .save_file();
-        if let Some(file) = file {
-            match export_csv(&file, &self.summary) {
-                Ok(()) => self.status(format!("CSV сохранён · {}", file.display()), false),
-                Err(error) => self.status(format!("Не удалось сохранить CSV. {error}"), true),
-            }
-        }
     }
 }
 
@@ -835,9 +806,10 @@ impl eframe::App for WarehouseApp {
                             .size(22.0),
                     );
                     ui.separator();
+                    ui.label(RichText::new("Многоканальная СМО с очередью").color(MUTED));
+                    ui.separator();
                     ui.selectable_value(&mut self.page, Page::Run, "Смена");
                     ui.selectable_value(&mut self.page, Page::Flows, "Потоки и посты");
-                    ui.selectable_value(&mut self.page, Page::Series, "Сравнение FIFO и FILO");
                 });
             });
         egui::TopBottomPanel::bottom("status")
@@ -849,7 +821,7 @@ impl eframe::App for WarehouseApp {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if self.receiver.is_some() {
-                        ui.add(egui::ProgressBar::new(self.progress).desired_width(132.0));
+                        ui.spinner();
                     }
                     ui.label(RichText::new(&self.status).color(if self.error {
                         Color32::from_rgb(255, 145, 137)
@@ -864,18 +836,70 @@ impl eframe::App for WarehouseApp {
                 .id_salt(match self.page {
                     Page::Run => "run_page",
                     Page::Flows => "flows_page",
-                    Page::Series => "series_page",
                 })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     match self.page {
                         Page::Run => self.run_page(ui),
                         Page::Flows => self.flows_page(ui),
-                        Page::Series => self.series_page(ui, ctx),
                     }
                 });
         });
     }
+}
+
+impl Default for PostForm {
+    fn default() -> Self {
+        Self {
+            multiplier: 1.0,
+            mode: None,
+        }
+    }
+}
+
+fn summary_row(ui: &mut Ui, label: &str, value: impl Into<String>) {
+    ui.label(RichText::new(label).color(MUTED));
+    ui.label(RichText::new(value).strong());
+    ui.end_row();
+}
+
+fn stat_card(ui: &mut Ui, title: &str, value: String, hint: &str) {
+    card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.set_min_height(72.0);
+        ui.label(RichText::new(title).small().color(MUTED));
+        ui.label(RichText::new(value).monospace().size(20.0).color(AMBER));
+        ui.label(RichText::new(hint).small().color(MUTED));
+    });
+}
+
+fn slider_f64(
+    ui: &mut Ui,
+    caption: &str,
+    value: &mut f64,
+    range: RangeInclusive<f64>,
+    suffix: &str,
+    decimals: usize,
+) {
+    ui.label(RichText::new(caption).color(MUTED));
+    ui.add(
+        egui::Slider::new(value, range)
+            .suffix(suffix)
+            .fixed_decimals(decimals),
+    );
+    ui.add_space(2.0);
+}
+
+fn slider_usize(ui: &mut Ui, caption: &str, value: &mut usize, range: RangeInclusive<usize>) {
+    ui.label(RichText::new(caption).color(MUTED));
+    ui.add(egui::Slider::new(value, range));
+    ui.add_space(2.0);
+}
+
+fn slider_u64(ui: &mut Ui, caption: &str, value: &mut u64, range: RangeInclusive<u64>) {
+    ui.label(RichText::new(caption).color(MUTED));
+    ui.add(egui::Slider::new(value, range));
+    ui.add_space(2.0);
 }
 
 fn heading_row<const N: usize>(ui: &mut Ui, headings: [&str; N]) {
@@ -883,26 +907,6 @@ fn heading_row<const N: usize>(ui: &mut Ui, headings: [&str; N]) {
         ui.label(RichText::new(heading).color(AMBER));
     }
     ui.end_row();
-}
-
-fn parse_number(raw: &str, label: &str) -> Result<f64, String> {
-    raw.trim()
-        .replace(',', ".")
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite())
-        .ok_or_else(|| format!("Введите конечное число в поле «{label}»."))
-}
-
-fn parse_integer<T: std::str::FromStr>(raw: &str, label: &str) -> Result<T, String> {
-    raw.trim()
-        .parse()
-        .map_err(|_| format!("Введите целое число от нуля в поле «{label}»."))
-}
-
-fn edit(ui: &mut Ui, caption: &str, text: &mut String) {
-    ui.label(RichText::new(caption).color(MUTED));
-    ui.add(egui::TextEdit::singleline(text).desired_width(132.0));
 }
 
 fn pick<T: Copy + PartialEq>(
@@ -920,43 +924,6 @@ fn pick<T: Copy + PartialEq>(
                 ui.selectable_value(selected, option, label(option));
             }
         });
-}
-
-fn series_lines(rows: &[Summary]) -> Vec<Line> {
-    let mut lines = Vec::new();
-    for &flow in Flow::ALL {
-        for &duration in Duration::ALL {
-            for &rule in Discipline::ALL {
-                let values: Vec<_> = rows
-                    .iter()
-                    .filter(|row| {
-                        let settings = row.settings;
-                        settings.flow == flow
-                            && settings.duration == duration
-                            && settings.discipline == rule
-                    })
-                    .filter_map(|row| row.averages[0].map(|value| (row.settings.rate, value)))
-                    .collect();
-                if !values.is_empty() {
-                    let flow = match flow {
-                        Flow::Regular => "Рег.",
-                        Flow::Poisson => "Пуассон",
-                        Flow::Erlang => "Эрланг",
-                    };
-                    let duration = match duration {
-                        Duration::Fixed => "пост.",
-                        Duration::Exponential => "эксп.",
-                        Duration::Uniform => "равн.",
-                    };
-                    lines.push(Line {
-                        label: format!("{flow} · {duration} · {}", rule.label()),
-                        values,
-                    });
-                }
-            }
-        }
-    }
-    lines
 }
 
 fn flow_lines(run: &Run, settings: Settings, view: FlowView) -> Vec<Line> {
