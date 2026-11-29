@@ -182,6 +182,7 @@ pub struct Metrics {
     pub refusal: Option<f64>,
     pub wait: Option<f64>,
     pub wait_p95: Option<f64>,
+    pub mean_queue: f64,
     pub max_queue: usize,
     pub utilization: f64,
     pub input_rate: f64,
@@ -273,6 +274,8 @@ pub fn simulate(parts: &[Part], settings: Settings, keep_queue: bool) -> Run {
     let mut busy = vec![0.0; settings.channel_count];
     let mut departures = Vec::new();
     let mut max_queue = 0;
+    let mut queue_area = 0.0;
+    let mut last_queue_time = 0.0;
 
     loop {
         let arrival = records
@@ -288,6 +291,8 @@ pub fn simulate(parts: &[Part], settings: Settings, keep_queue: bool) -> Run {
             break;
         }
         let previous_length = waiting.len();
+        queue_area += previous_length as f64 * (time - last_queue_time);
+        last_queue_time = time;
         for (channel, slot) in active.iter_mut().enumerate() {
             if let Some((index, _)) = slot.filter(|&(_, finish)| finish == time) {
                 records[index].finish = Some(time);
@@ -345,6 +350,7 @@ pub fn simulate(parts: &[Part], settings: Settings, keep_queue: bool) -> Run {
     if keep_queue {
         queue.push((shift, waiting.len() as f64));
     }
+    queue_area += waiting.len() as f64 * (shift - last_queue_time);
     let channels: Vec<_> = channel_services
         .iter()
         .zip(&channel_departures)
@@ -363,7 +369,14 @@ pub fn simulate(parts: &[Part], settings: Settings, keep_queue: bool) -> Run {
         .map(|channel| channel.utilization)
         .sum::<f64>()
         / settings.channel_count as f64;
-    let metrics = measure(&records, &departures, shift, max_queue, utilization);
+    let metrics = measure(
+        &records,
+        &departures,
+        shift,
+        max_queue,
+        utilization,
+        queue_area / shift,
+    );
     Run {
         metrics,
         records,
@@ -495,6 +508,7 @@ fn measure(
     shift: f64,
     max_queue: usize,
     utilization: f64,
+    mean_queue: f64,
 ) -> Metrics {
     let mut completed = 0;
     let mut rejected = 0;
@@ -524,6 +538,7 @@ fn measure(
         refusal: (arrived != 0).then(|| rejected as f64 / arrived as f64),
         wait,
         wait_p95,
+        mean_queue,
         max_queue,
         utilization,
         input_rate: 60.0 * arrived as f64 / shift,
@@ -566,6 +581,22 @@ mod tests {
         );
         assert_eq!(filo.records[2].start, Some(6.0));
         assert_eq!(filo.metrics.completed, 2);
+    }
+
+    #[test]
+    fn mean_queue_is_time_average() {
+        let parts = [part(1, 0.0, 6.0), part(2, 1.0, 1.0), part(3, 2.0, 1.0)];
+        let run = simulate(
+            &parts,
+            Settings {
+                shift: 10.0,
+                capacity: 10,
+                channel_count: 1,
+                ..Settings::default()
+            },
+            false,
+        );
+        assert!((run.metrics.mean_queue - 1.0).abs() < 1e-9);
     }
 
     #[test]

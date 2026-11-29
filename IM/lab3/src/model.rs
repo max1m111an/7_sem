@@ -121,6 +121,7 @@ pub struct Metrics {
     pub refusal: Option<f64>,
     pub wait: Option<f64>,
     pub wait_p95: Option<f64>,
+    pub mean_queue: f64,
     pub max_queue: usize,
     pub utilization: f64,
 }
@@ -200,6 +201,8 @@ pub fn simulate(parts: &[Part], settings: Settings, keep_queue: bool) -> Run {
     let mut next = 0;
     let mut active: Option<(usize, f64)> = None;
     let mut max_queue = 0;
+    let mut queue_area = 0.0;
+    let mut last_queue_time = 0.0;
 
     while next < records.len() || active.is_some_and(|(_, finish)| finish <= shift) {
         let arrival = records
@@ -234,6 +237,8 @@ pub fn simulate(parts: &[Part], settings: Settings, keep_queue: bool) -> Run {
             }
             next += 1;
         }
+        queue_area += previous_length as f64 * (time - last_queue_time);
+        last_queue_time = time;
         if keep_queue && waiting.len() != previous_length {
             queue.push((time, waiting.len() as f64));
         }
@@ -241,7 +246,8 @@ pub fn simulate(parts: &[Part], settings: Settings, keep_queue: bool) -> Run {
     if keep_queue {
         queue.push((shift, waiting.len() as f64));
     }
-    let metrics = measure(&records, shift, max_queue);
+    queue_area += waiting.len() as f64 * (shift - last_queue_time);
+    let metrics = measure(&records, shift, max_queue, queue_area / shift);
     Run {
         metrics,
         records,
@@ -255,7 +261,7 @@ fn start_service(records: &mut [Record], index: usize, time: f64) -> (usize, f64
     (index, time + record.part.duration)
 }
 
-fn measure(records: &[Record], shift: f64, max_queue: usize) -> Metrics {
+fn measure(records: &[Record], shift: f64, max_queue: usize, mean_queue: f64) -> Metrics {
     let mut completed = 0;
     let mut rejected = 0;
     let mut busy = 0.0;
@@ -286,6 +292,7 @@ fn measure(records: &[Record], shift: f64, max_queue: usize) -> Metrics {
         refusal: (arrived != 0).then(|| rejected as f64 / arrived as f64),
         wait,
         wait_p95,
+        mean_queue,
         max_queue,
         utilization: busy / shift,
     }
@@ -324,6 +331,21 @@ mod tests {
         );
         assert_eq!(filo.records[2].start, Some(6.0));
         assert_eq!(filo.metrics.completed, 2);
+    }
+
+    #[test]
+    fn mean_queue_is_time_average() {
+        let parts = [part(1, 0.0, 6.0), part(2, 1.0, 1.0), part(3, 2.0, 1.0)];
+        let run = simulate(
+            &parts,
+            Settings {
+                shift: 10.0,
+                capacity: 10,
+                ..Settings::default()
+            },
+            false,
+        );
+        assert!((run.metrics.mean_queue - 1.0).abs() < 1e-9);
     }
 
     #[test]

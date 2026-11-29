@@ -316,7 +316,7 @@ impl WarehouseApp {
                                 "Загрузка ρ = λ/(nμ) = {}",
                                 format_number(self.form.settings().load())
                             ))
-                            .small()
+                            //.small()
                             .color(MUTED),
                         );
 
@@ -469,32 +469,6 @@ impl WarehouseApp {
             RichText::new("Сколько деталей прошло через посты и что с ними произошло.")
                 .color(MUTED),
         );
-        ui.columns(4, |columns| {
-            stat_card(
-                &mut columns[0],
-                "Поступило",
-                metrics.arrived.to_string(),
-                "деталей пришло на контроль",
-            );
-            stat_card(
-                &mut columns[1],
-                "Проверено",
-                metrics.completed.to_string(),
-                "деталей прошли контроль",
-            );
-            stat_card(
-                &mut columns[2],
-                "Отказов",
-                metrics.rejected.to_string(),
-                "не поместились в очередь",
-            );
-            stat_card(
-                &mut columns[3],
-                "Осталось",
-                metrics.remaining.to_string(),
-                "ждут проверки к концу смены",
-            );
-        });
 
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -542,15 +516,21 @@ impl WarehouseApp {
                 "95% деталей ждали не дольше",
             );
         });
-        ui.columns(2, |columns| {
+        ui.columns(3, |columns| {
             stat_card(
                 &mut columns[0],
+                "Средняя длина очереди, деталей",
+                display(Some(metrics.mean_queue)),
+                "среднее по времени за смену",
+            );
+            stat_card(
+                &mut columns[1],
                 "Пик очереди, деталей",
                 metrics.max_queue.to_string(),
                 "максимум одновременно в очереди",
             );
             stat_card(
-                &mut columns[1],
+                &mut columns[2],
                 "Средняя загрузка постов, %",
                 display(Some(utilization)),
                 "доля времени смены, когда посты заняты",
