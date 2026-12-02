@@ -59,7 +59,6 @@ pub struct Settings {
     pub discipline: Discipline,
     pub channel_count: usize,
     pub channels: [Channel; MAX_CHANNELS],
-    pub bucket: f64,
 }
 
 impl Default for Settings {
@@ -75,7 +74,6 @@ impl Default for Settings {
             discipline: Discipline::Fifo,
             channel_count: 1,
             channels: [Channel::DEFAULT; MAX_CHANNELS],
-            bucket: 30.0,
         }
     }
 }
@@ -121,11 +119,6 @@ impl Settings {
         }
         if !(1..=MAX_CHANNELS).contains(&self.channel_count) {
             return Err(format!("Число постов должно быть от 1 до {MAX_CHANNELS}."));
-        }
-        if !self.bucket.is_finite() || self.bucket <= 0.0 || self.shift / self.bucket > 2000.0 {
-            return Err(
-                "Шаг графика должен быть положительным и давать не более 2000 интервалов.".into(),
-            );
         }
         for (index, post) in self.posts().iter().enumerate() {
             let mean = self.mean * post.multiplier;
@@ -477,31 +470,6 @@ fn gaps(mut times: impl Iterator<Item = f64>) -> Sample {
     }))
 }
 
-pub fn intensity_steps(
-    times: impl Iterator<Item = f64>,
-    shift: f64,
-    bucket: f64,
-) -> Vec<(f64, f64)> {
-    let mut count = ((shift / bucket).ceil() as usize).max(1);
-    if count > 1 && (count - 1) as f64 * bucket >= shift {
-        count -= 1;
-    }
-    let mut counts = vec![0; count];
-    for time in times {
-        counts[((time / bucket) as usize).min(count - 1)] += 1;
-    }
-    let mut points: Vec<_> = counts
-        .into_iter()
-        .enumerate()
-        .map(|(index, events)| {
-            let start = index as f64 * bucket;
-            (start, events as f64 * 60.0 / (shift - start).min(bucket))
-        })
-        .collect();
-    points.push((shift, points.last().unwrap().1));
-    points
-}
-
 fn measure(
     records: &[Record],
     departures: &[f64],
@@ -685,10 +653,6 @@ mod tests {
         assert_eq!(
             run.channels.iter().map(|post| post.throughput).sum::<f64>(),
             run.metrics.throughput
-        );
-        assert_eq!(
-            intensity_steps(run.departures.iter().copied(), 8.0, 3.0),
-            vec![(0.0, 0.0), (3.0, 40.0), (6.0, 90.0), (8.0, 90.0)]
         );
     }
 

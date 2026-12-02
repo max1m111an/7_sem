@@ -1,8 +1,5 @@
 use crate::{
-    model::{
-        generate, intensity_steps, simulate, Channel, Discipline, Duration, Flow, Run, Settings,
-        MAX_CHANNELS,
-    },
+    model::{generate, simulate, Channel, Discipline, Duration, Flow, Run, Settings, MAX_CHANNELS},
     visuals::{self, card, display, draw_chart, format_number, primary, Line, AMBER, MUTED},
 };
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -11,19 +8,6 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
 };
-
-#[derive(Clone, Copy, PartialEq)]
-enum Page {
-    Run,
-    Flows,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum FlowView {
-    Total,
-    ChannelOutput(usize),
-    ChannelTimes(usize),
-}
 
 enum Message {
     Run(Run, Settings),
@@ -35,7 +19,6 @@ struct Form {
     shift: f64,
     capacity: usize,
     mean: f64,
-    bucket: f64,
     seed: u64,
     flow: Flow,
     duration: Duration,
@@ -62,7 +45,6 @@ impl Form {
             shift: self.shift,
             capacity: self.capacity,
             mean: self.mean,
-            bucket: self.bucket,
             seed: self.seed,
             flow: self.flow,
             duration: self.duration,
@@ -81,7 +63,6 @@ impl Default for Form {
             shift: base.shift,
             capacity: base.capacity,
             mean: base.mean,
-            bucket: base.bucket,
             seed: base.seed,
             flow: base.flow,
             duration: base.duration,
@@ -101,12 +82,9 @@ impl Default for Form {
 }
 
 pub struct WarehouseApp {
-    page: Page,
     form: Form,
     run: Option<(Run, Settings)>,
     queue_plot: Vec<Line>,
-    flow_plot: Vec<Line>,
-    flow_view: FlowView,
     receiver: Option<Receiver<Message>>,
     status: String,
     error: bool,
@@ -115,12 +93,9 @@ pub struct WarehouseApp {
 impl Default for WarehouseApp {
     fn default() -> Self {
         Self {
-            page: Page::Run,
             form: Form::default(),
             run: None,
             queue_plot: Vec::new(),
-            flow_plot: Vec::new(),
-            flow_view: FlowView::Total,
             receiver: None,
             status: "Готово к запуску".into(),
             error: false,
@@ -182,8 +157,6 @@ impl WarehouseApp {
                         label: String::new(),
                         values: std::mem::take(&mut run.queue),
                     }];
-                    self.flow_view = FlowView::Total;
-                    self.flow_plot = flow_lines(&run, settings, self.flow_view);
                     self.status(
                         format!(
                             "Смена рассчитана · поступило {} деталей",
@@ -238,14 +211,6 @@ impl WarehouseApp {
                             0,
                         );
                         slider_u64(ui, "Зерно генератора", &mut self.form.seed, 0..=9999);
-                        slider_f64(
-                            ui,
-                            "Шаг графика",
-                            &mut self.form.bucket,
-                            1.0..=120.0,
-                            " мин",
-                            0,
-                        );
 
                         ui.add_space(6.0);
                         ui.separator();
@@ -624,148 +589,6 @@ impl WarehouseApp {
             }
         });
     }
-
-    fn flows_page(&mut self, ui: &mut Ui) {
-        let Some((run, settings)) = &self.run else {
-            ui.label("Запустите смену, чтобы увидеть статистику потоков.");
-            return;
-        };
-        ui.heading("Входной и выходной потоки");
-        ui.label(
-            RichText::new(format!(
-                "Окно графика — {} мин · {} · {} каналов",
-                format_number(settings.bucket),
-                settings.discipline.label(),
-                settings.channel_count
-            ))
-            .color(MUTED),
-        );
-        let previous = self.flow_view;
-        let caption = match self.flow_view {
-            FlowView::Total => "Вход и общий выход".into(),
-            FlowView::ChannelOutput(post) => format!("Интенсивность выхода поста №{post}"),
-            FlowView::ChannelTimes(post) => format!("Длительность проверок поста №{post}"),
-        };
-        ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("flow view")
-                .selected_text(caption)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.flow_view, FlowView::Total, "Вход и общий выход");
-                    for post in 1..=settings.channel_count {
-                        ui.selectable_value(
-                            &mut self.flow_view,
-                            FlowView::ChannelOutput(post),
-                            format!("Интенсивность выхода поста №{post}"),
-                        );
-                        ui.selectable_value(
-                            &mut self.flow_view,
-                            FlowView::ChannelTimes(post),
-                            format!("Длительность проверок поста №{post}"),
-                        );
-                    }
-                });
-        });
-        if previous != self.flow_view {
-            self.flow_plot = flow_lines(run, *settings, self.flow_view);
-        }
-        let duration = matches!(self.flow_view, FlowView::ChannelTimes(_));
-        card().show(ui, |ui| {
-            draw_chart(
-                ui,
-                &self.flow_plot,
-                !duration,
-                "Время смены, мин",
-                if duration {
-                    "Длительность проверки, мин"
-                } else {
-                    "Интенсивность, дет./ч"
-                },
-            )
-        });
-        egui::Grid::new("flow stats")
-            .striped(true)
-            .spacing([16.0, 8.0])
-            .show(ui, |ui| {
-                heading_row(
-                    ui,
-                    [
-                        "Поток",
-                        "Событий",
-                        "Дет./ч",
-                        "Интервал, мин",
-                        "σ, мин",
-                        "CV",
-                    ],
-                );
-                for (label, events, rate, stats) in [
-                    (
-                        "Вход",
-                        run.metrics.arrived,
-                        run.metrics.input_rate,
-                        run.metrics.input_stats,
-                    ),
-                    (
-                        "Выход",
-                        run.metrics.completed,
-                        run.metrics.throughput,
-                        run.metrics.output_stats,
-                    ),
-                ] {
-                    ui.label(label);
-                    ui.label(events.to_string());
-                    for value in [Some(rate), stats.mean, stats.sd, stats.cv] {
-                        ui.label(display(value));
-                    }
-                    ui.end_row();
-                }
-            });
-        ui.heading("Поток обслуживания по постам");
-        egui::ScrollArea::horizontal()
-            .id_salt("channel stats")
-            .show(ui, |ui| {
-                egui::Grid::new("post stats")
-                    .striped(true)
-                    .spacing([13.0, 8.0])
-                    .show(ui, |ui| {
-                        heading_row(
-                            ui,
-                            [
-                                "Пост",
-                                "Режим",
-                                "Начато",
-                                "Выход",
-                                "Дет./ч",
-                                "Загрузка, %",
-                                "Проверка, мин",
-                                "σ проверки",
-                                "CV проверки",
-                                "Интервал выхода, мин",
-                                "CV выхода",
-                            ],
-                        );
-                        for (index, (post, stats)) in
-                            settings.posts().iter().zip(&run.channels).enumerate()
-                        {
-                            ui.label((index + 1).to_string());
-                            ui.label(post.mode.unwrap_or(settings.duration).label());
-                            ui.label(stats.started.to_string());
-                            ui.label(stats.completed.to_string());
-                            for value in [
-                                Some(stats.throughput),
-                                Some(stats.utilization * 100.0),
-                                stats.service.mean,
-                                stats.service.sd,
-                                stats.service.cv,
-                                stats.output.mean,
-                                stats.output.cv,
-                            ] {
-                                ui.label(display(value));
-                            }
-                            ui.end_row();
-                        }
-                    });
-            });
-    }
 }
 
 impl eframe::App for WarehouseApp {
@@ -787,9 +610,6 @@ impl eframe::App for WarehouseApp {
                     );
                     ui.separator();
                     ui.label(RichText::new("Многоканальная СМО с очередью").color(MUTED));
-                    ui.separator();
-                    ui.selectable_value(&mut self.page, Page::Run, "Смена");
-                    ui.selectable_value(&mut self.page, Page::Flows, "Потоки и посты");
                 });
             });
         egui::TopBottomPanel::bottom("status")
@@ -813,16 +633,10 @@ impl eframe::App for WarehouseApp {
         self.sidebar(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical()
-                .id_salt(match self.page {
-                    Page::Run => "run_page",
-                    Page::Flows => "flows_page",
-                })
+                .id_salt("run_page")
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    match self.page {
-                        Page::Run => self.run_page(ui),
-                        Page::Flows => self.flows_page(ui),
-                    }
+                    self.run_page(ui);
                 });
         });
     }
@@ -882,13 +696,6 @@ fn slider_u64(ui: &mut Ui, caption: &str, value: &mut u64, range: RangeInclusive
     ui.add_space(2.0);
 }
 
-fn heading_row<const N: usize>(ui: &mut Ui, headings: [&str; N]) {
-    for heading in headings {
-        ui.label(RichText::new(heading).color(AMBER));
-    }
-    ui.end_row();
-}
-
 fn pick<T: Copy + PartialEq>(
     ui: &mut Ui,
     id: &'static str,
@@ -904,54 +711,4 @@ fn pick<T: Copy + PartialEq>(
                 ui.selectable_value(selected, option, label(option));
             }
         });
-}
-
-fn flow_lines(run: &Run, settings: Settings, view: FlowView) -> Vec<Line> {
-    if let FlowView::ChannelTimes(post) = view {
-        let mut values: Vec<_> = run
-            .records
-            .iter()
-            .filter(|record| record.channel == Some(post))
-            .filter_map(|record| record.start.zip(record.service))
-            .collect();
-        values.sort_by(|left, right| left.0.total_cmp(&right.0));
-        return if values.is_empty() {
-            Vec::new()
-        } else {
-            vec![Line {
-                label: format!("Пост №{post}"),
-                values,
-            }]
-        };
-    }
-    let mut lines = vec![
-        Line {
-            label: "Вход".into(),
-            values: intensity_steps(
-                run.records.iter().map(|record| record.part.arrival),
-                settings.shift,
-                settings.bucket,
-            ),
-        },
-        Line {
-            label: "Общий выход".into(),
-            values: intensity_steps(
-                run.departures.iter().copied(),
-                settings.shift,
-                settings.bucket,
-            ),
-        },
-    ];
-    if let FlowView::ChannelOutput(post) = view {
-        let times = run
-            .records
-            .iter()
-            .filter(|record| record.channel == Some(post))
-            .filter_map(|record| record.finish);
-        lines.push(Line {
-            label: format!("Выход поста №{post}"),
-            values: intensity_steps(times, settings.shift, settings.bucket),
-        });
-    }
-    lines
 }

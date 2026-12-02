@@ -40,6 +40,25 @@ pub fn format_number(value: f64) -> String {
         .replace('.', ",")
 }
 
+fn integer_tick_step(max: f64) -> f64 {
+    if !(max > 0.0) {
+        return 1.0;
+    }
+    let raw = (max / 8.0).ceil().max(1.0);
+    let magnitude = 10f64.powf(raw.log10().floor());
+    let normalized = raw / magnitude;
+    let nice = if normalized <= 1.0 {
+        1.0
+    } else if normalized <= 2.0 {
+        2.0
+    } else if normalized <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    (nice * magnitude).max(1.0)
+}
+
 pub fn primary(title: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(title).strong().color(DARK_TEXT))
         .fill(AMBER)
@@ -76,26 +95,38 @@ pub fn draw_chart(ui: &mut Ui, values: &[(f64, f64)], x_label: &str, y_label: &s
     let max_x = values.iter().map(|&(x, _)| x).fold(0.0, f64::max);
     let max_y = values.iter().map(|&(_, y)| y).fold(0.0, f64::max);
     let x_scale = if max_x > 0.0 { max_x } else { 1.0 };
-    let y_scale = if max_y > 0.0 { max_y } else { 1.0 };
+    let y_step = integer_tick_step(max_y);
+    let y_scale = if max_y > 0.0 {
+        (max_y / y_step).ceil() * y_step
+    } else {
+        y_step
+    };
     let point = |x: f64, y: f64| {
         Pos2::new(
             plot.left() + (x / x_scale) as f32 * plot.width(),
             plot.bottom() - (y / y_scale) as f32 * plot.height(),
         )
     };
-    for tick in 0..=4 {
-        let fraction = tick as f64 / 4.0;
-        let position = point(x_scale * fraction, y_scale * fraction);
+    let y_ticks = (y_scale / y_step).round() as usize;
+    for tick in 0..=y_ticks {
+        let value = tick as f64 * y_step;
+        let position = point(0.0, value);
         painter.hline(plot.x_range(), position.y, Stroke::new(1.0_f32, BORDER));
         painter.text(
             Pos2::new(plot.left() - 7.0, position.y),
             Align2::RIGHT_CENTER,
-            format_number(y_scale * fraction),
+            format_number(value),
             FontId::monospace(10.0),
             MUTED,
         );
+    }
+    for tick in 0..=4 {
+        let fraction = tick as f64 / 4.0;
         painter.text(
-            Pos2::new(position.x, plot.bottom() + 5.0),
+            Pos2::new(
+                plot.left() + fraction as f32 * plot.width(),
+                plot.bottom() + 5.0,
+            ),
             Align2::CENTER_TOP,
             format_number(x_scale * fraction),
             FontId::monospace(10.0),
