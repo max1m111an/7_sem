@@ -10,7 +10,9 @@
 
 import express from "express";
 import cors from "cors";
-import { supabase_itog, forUserItog } from "./supabaseClient.js";
+import { projectDatabase } from "./supabaseClient.js";
+
+const { publicDb, requireUser } = projectDatabase("ITOG");
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -120,42 +122,6 @@ function parseId(req) {
   return id;
 }
 
-// ---------- Supabase: клиент от имени пользователя ----------
-
-function bearerToken(req) {
-  const header = req.headers.authorization || "";
-  const [scheme, token] = header.split(" ");
-  return scheme?.toLowerCase() === "bearer" && token ? token.trim() : "";
-}
-
-// Если токен передан, запросы идут от имени пользователя и RLS видит
-// auth.uid(). Без токена остаётся анонимный клиент — тогда RLS-политика
-// сама решит, можно ли читать/изменять строку.
-function getDb(req) {
-  const token = bearerToken(req);
-  return (token && forUserItog(token)) || supabase_itog;
-}
-
-// userId из access_token нужен, только если клиент не прислал user_id.
-// Токен всё равно проверяет сама база (RLS), поэтому декодирование без
-// проверки подписи здесь безопасно.
-function userIdFromToken(token) {
-  try {
-    const payload = JSON.parse(
-      Buffer.from(token.split(".")[1], "base64url").toString("utf8")
-    );
-    return payload.sub || null;
-  } catch {
-    return null;
-  }
-}
-
-function insertUser(req) {
-  const fromBody = String(req.body?.user_id ?? "").trim();
-  if (fromBody) return fromBody;
-  return userIdFromToken(bearerToken(req));
-}
-
 // ---------- ошибки Supabase ----------
 
 function supabaseStatus(code) {
@@ -183,11 +149,12 @@ function throwIfError(error, fallback = "Ошибка Supabase") {
 
 function createCrudRouter({ table, fields, label, select = "*", map = (row) => row }) {
   const router = express.Router();
+  router.use(requireUser);
 
   router.get(
     "/",
     asyncHandler(async (_req, res) => {
-      const { data, error } = await supabase_itog
+      const { data, error } = await publicDb
         .from(table)
         .select(select)
         .order("id");
@@ -200,7 +167,7 @@ function createCrudRouter({ table, fields, label, select = "*", map = (row) => r
     "/:id",
     asyncHandler(async (req, res) => {
       const id = parseId(req);
-      const { data, error } = await supabase_itog
+      const { data, error } = await publicDb
         .from(table)
         .select(select)
         .eq("id", id)
@@ -215,15 +182,15 @@ function createCrudRouter({ table, fields, label, select = "*", map = (row) => r
     "/",
     asyncHandler(async (req, res) => {
       const payload = payloadFromBody(req.body, fields);
-      const userId = insertUser(req);
-      if (userId) payload.user_id = userId;
+      payload.user_id = req.userId;
 
-      const { data, error } = await getDb(req)
+      const { data, error } = await req.db
         .from(table)
-        .insert([payload])
-        .select(select);
+        .insert(payload)
+        .select(select)
+        .single();
       throwIfError(error, `Не удалось добавить запись (${table})`);
-      res.status(201).json(map(data?.[0] ?? payload));
+      res.status(201).json(map(data));
     })
   );
 
@@ -233,10 +200,11 @@ function createCrudRouter({ table, fields, label, select = "*", map = (row) => r
       const id = parseId(req);
       const payload = payloadFromBody(req.body, fields);
 
-      const { data, error } = await getDb(req)
+      const { data, error } = await req.db
         .from(table)
         .update(payload)
         .eq("id", id)
+        .eq("user_id", req.userId)
         .select(select);
       throwIfError(error, `Не удалось изменить запись (${table})`);
       if (!data?.length) {
@@ -251,10 +219,11 @@ function createCrudRouter({ table, fields, label, select = "*", map = (row) => r
     asyncHandler(async (req, res) => {
       const id = parseId(req);
 
-      const { data, error } = await getDb(req)
+      const { data, error } = await req.db
         .from(table)
         .delete()
         .eq("id", id)
+        .eq("user_id", req.userId)
         .select(select);
       throwIfError(error, `Не удалось удалить запись (${table})`);
       if (!data?.length) {
@@ -287,11 +256,12 @@ const servicesRouter = createCrudRouter({
 
 // Вложенный select заменяет JOIN и возвращает названия игры и услуги.
 const GAME_SERVICE_SELECT =
-  "id,game_id,games(title),service_id,services(title),session_time,room";
+  "id,user_id,game_id,games(title),service_id,services(title),session_time,room";
 
 function mapGameService(row) {
   return {
     id: row.id,
+    user_id: row.user_id,
     game_id: row.game_id,
     game_title: row.games?.title ?? null,
     service_id: row.service_id,
@@ -341,13 +311,6 @@ app.use((err, _req, res, _next) => {
 });
 
 // ---------- запуск ----------
-
-if (!supabase_itog) {
-  console.error(
-    "Не заданы SUPABASE_URL_ITOG и SUPABASE_PUBLISHABLE_KEY_ITOG в .env — сервер GameZone не может подключиться к Supabase."
-  );
-  process.exit(1);
-}
 
 app.listen(PORT, () => {
   console.log(`Сервер GameZone запущен на http://localhost:${PORT}`);

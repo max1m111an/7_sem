@@ -182,3 +182,15 @@ a { color: #2a6f3a; }
   .signup-form label { grid-column: auto; }
   .review-rating { margin-left: 0; }
 }
+
+.account-menu {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .75rem;
+}
+.account-menu span { max-width: 16ch; overflow-wrap: anywhere; }
+.account-menu button { cursor: pointer; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: .4rem; padding: .35rem .65rem; }
+.auth-page.admin-card { width: min(28rem, calc(100% - 2rem)); margin: 3rem auto; }
+.auth-page form { display: grid; gap: 1rem; margin: 1rem 0; }
+.auth-hint { margin: 1rem 0; }

@@ -11,6 +11,7 @@ const timeFormat = new Intl.DateTimeFormat("ru-RU", {
 
 function Header({
   title,
+  account,
   navItems,
   activeItem,
   onNavigate,
@@ -110,7 +111,7 @@ function Header({
         {time}
       </span>
 
-      <nav className="nav" ref={navRef} aria-label="Основное меню">
+      <nav className="nav" ref={navRef} onClick={() => setIsMenuOpen(false)} aria-label="Основное меню">
         <span
           className={indicator.ready ? "nav-indicator is-ready" : "nav-indicator"}
           style={{
@@ -132,6 +133,7 @@ function Header({
             {item.label}
           </Link>
         ))}
+        {account}
       </nav>
 
       <div className="header-actions">

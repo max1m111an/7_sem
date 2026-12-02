@@ -1,3 +1,4 @@
+import { AccountMenu, AuthPage, AuthProvider, useUser, writeOptions } from "./Auth.jsx";
 // ЛР №5 — React Router, вариант 04 (спортивный клуб «Атлет»).
 // После каждой темы идёт свой App; итоговый App — в конце файла.
 // Чтобы запустить отдельную тему, экспортируйте нужный AppTopicN.
@@ -292,9 +293,11 @@ function Header() {
             {({ isActive }) => (isActive ? '→ Услуги и цены' : 'Услуги и цены')}
           </NavLink>
           <NavLink to="/about">О сайте</NavLink>
+          <NavLink to="/products">Товары</NavLink>
           <NavLink to="/trains">Тренировки</NavLink>
           <NavLink to="/trainers">Тренеры</NavLink>
           <NavLink to="/schedule">Расписание</NavLink>
+          <AccountMenu />
         </nav>
       </div>
     </header>
@@ -604,7 +607,7 @@ async function api(path, options = {}) {
     })
   } catch (err) {
     throw new Error(
-      `Нет связи с API (${API_BASE}). Запустите сервер БД командой "make api" (или "make all"). ${err.message}`,
+      `Нет связи с API (${API_BASE}). Запустите сервер БД командой "make task" (или "make all-task"). ${err.message}`,
     )
   }
 
@@ -619,7 +622,7 @@ async function api(path, options = {}) {
     if (data?.error) throw new Error(data.error)
     if (response.status >= 500) {
       throw new Error(
-        `API недоступен (HTTP ${response.status}). Запустите "make api" (или "make all") — сервер task.js должен слушать порт ${import.meta.env.VITE_API_PORT || 3000}.`,
+        `API недоступен (HTTP ${response.status}). Запустите "make task" (или "make all-task") — сервер task.js должен слушать порт ${import.meta.env.VITE_API_PORT || 3000}.`,
       )
     }
     throw new Error(`Ошибка запроса: ${response.status}`)
@@ -649,20 +652,17 @@ function useCrud(path) {
   }, [path])
 
   async function create(values) {
-    await api(path, { method: 'POST', body: JSON.stringify(values) })
+    await api(path, await writeOptions("POST", values))
     await refresh()
   }
 
   async function update(id, values) {
-    await api(`${path}/${id}`, {
-      method: 'PUT',
-      body: JSON.stringify(values),
-    })
+    await api(`${path}/${id}`, await writeOptions("PUT", values))
     await refresh()
   }
 
   async function remove(id) {
-    await api(`${path}/${id}`, { method: 'DELETE' })
+    await api(`${path}/${id}`, await writeOptions("DELETE"))
     await refresh()
   }
 
@@ -687,7 +687,7 @@ function buildPayload(form, fields) {
 
     if (field.type === 'number') {
       const number = Number(raw)
-      if (!Number.isInteger(number)) {
+      if (field.step ? !Number.isFinite(number) : !Number.isInteger(number)) {
         throw new Error(`Поле «${field.label}» должно быть целым числом`)
       }
       payload[field.name] = number
@@ -727,6 +727,8 @@ function FieldInput({ field, value, onChange }) {
       <span>{field.label}</span>
       <input
         type={inputType}
+        step={field.step}
+        min={field.min}
         value={value}
         onChange={(event) => onChange(field.name, event.target.value)}
         required
@@ -736,6 +738,8 @@ function FieldInput({ field, value, onChange }) {
 }
 
 function EntityPage({ title, description, path, fields, empty, columns, hint }) {
+  const user = useUser();
+  const owns = (item) => Boolean(user && item.user_id === user.id);
   const { items, loading, error, refresh, create, update, remove } = useCrud(path)
   const [form, setForm] = useState(empty)
   const [editingId, setEditingId] = useState(null)
@@ -796,21 +800,23 @@ function EntityPage({ title, description, path, fields, empty, columns, hint }) 
 
       {hint && <p className="empty-note">{hint}</p>}
 
-      <section className="admin-card">
-        <h2>Добавить запись</h2>
-        <form className="admin-form" onSubmit={handleAdd}>
-          {fields.map((field) => (
-            <FieldInput
-              key={field.name}
-              field={field}
-              value={form[field.name]}
-              onChange={changeForm}
-            />
-          ))}
-          <button type="submit" className="btn">Добавить</button>
-        </form>
-        {actionError && <p className="form-error">{actionError}</p>}
-      </section>
+      {user ? (
+        <section className="admin-card">
+          <h2>Добавить запись</h2>
+          <form className="admin-form" onSubmit={handleAdd}>
+            {fields.map((field) => (
+              <FieldInput
+                key={field.name}
+                field={field}
+                value={form[field.name]}
+                onChange={changeForm}
+              />
+            ))}
+            <button type="submit" className="btn">Добавить</button>
+          </form>
+          {actionError && <p className="form-error">{actionError}</p>}
+        </section>
+      ) : <p className="auth-hint"><Link to="/login">Войдите</Link>, чтобы добавлять записи.</p>}
 
       <section className="admin-card">
         <h2>Список</h2>
@@ -835,12 +841,12 @@ function EntityPage({ title, description, path, fields, empty, columns, hint }) 
                   {columns.map((column) => (
                     <th key={column.name}>{column.label}</th>
                   ))}
-                  <th>Действия</th>
+                  {user && <th>Действия</th>}
                 </tr>
               </thead>
               <tbody>
                 {items.map((item) =>
-                  editingId === item.id ? (
+                  owns(item) && editingId === item.id ? (
                     <tr key={item.id}>
                       {fields.map((field) => (
                         <td key={field.name}>
@@ -877,22 +883,28 @@ function EntityPage({ title, description, path, fields, empty, columns, hint }) 
                             : item[column.name]}
                         </td>
                       ))}
-                      <td className="admin-actions">
-                        <button
-                          type="button"
-                          className="btn btn--small btn--ghost"
-                          onClick={() => startEdit(item)}
-                        >
-                          Изменить
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn--small btn--danger"
-                          onClick={() => handleDelete(item.id)}
-                        >
-                          Удалить
-                        </button>
-                      </td>
+                      {user && (
+                        <td>
+                          {owns(item) && (
+                            <div className="admin-actions">
+                              <button
+                                type="button"
+                                className="btn btn--small btn--ghost"
+                                onClick={() => startEdit(item)}
+                              >
+                                Изменить
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn--small btn--danger"
+                                onClick={() => handleDelete(item.id)}
+                              >
+                                Удалить
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      )}
                     </tr>
                   )
                 )}
@@ -904,6 +916,12 @@ function EntityPage({ title, description, path, fields, empty, columns, hint }) 
     </div>
   )
 }
+
+const PRODUCT_FIELDS = [
+  { name: 'name', label: 'Название' },
+  { name: 'price', label: 'Цена, ₽', type: 'number', step: '0.01', min: 0 },
+]
+const EMPTY_PRODUCT = { name: '', price: '' }
 
 const TRAIN_FIELDS = [
   { name: 'name', label: 'Название' },
@@ -1047,9 +1065,13 @@ function AppTopic7() {
             <Route index element={<ProductDetails />} />
             <Route path="reviews" element={<ProductReviews />} />
           </Route>
+          <Route path="/products" element={<EntityPage title="Товары" path="/products"
+            fields={PRODUCT_FIELDS} columns={PRODUCT_FIELDS} empty={EMPTY_PRODUCT} />} />
           <Route path="/trains" element={<TrainsPage />} />
           <Route path="/trainers" element={<TrainersPage />} />
           <Route path="/schedule" element={<SchedulePage />} />
+          <Route path="/login" element={<AuthPage key="login" />} />
+          <Route path="/register" element={<AuthPage key="register" register />} />
           <Route path="*" element={<NotFoundPage />} />
         </Routes>
       </main>
@@ -1063,7 +1085,7 @@ function AppTopic7() {
 
 // Вариант А: приложение темы 7 и есть итоговый вариант.
 export function App() {
-  return <AppTopic7 />
+  return <AuthProvider><AppTopic7 /></AuthProvider>
 }
 
 export default App

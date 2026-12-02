@@ -13,7 +13,9 @@
 
 import express from "express";
 import cors from "cors";
-import { supabase_task, forUserTask } from "./supabaseClient.js";
+import { projectDatabase } from "./supabaseClient.js";
+
+const { publicDb, requireUser } = projectDatabase("TASK");
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -85,6 +87,13 @@ function parseValue(type, raw, field) {
     return value;
   }
 
+  if (type === "decimal") {
+    if (!["number", "string"].includes(typeof raw) || !String(raw).trim() || !Number.isFinite(Number(raw)) || Number(raw) < 0) {
+      throw new HttpError(400, "Цена должна быть неотрицательным числом");
+    }
+    return Number(raw);
+  }
+
   if (type === "time") {
     const value = String(raw ?? "").trim();
     if (!/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(value)) {
@@ -111,42 +120,6 @@ function parseId(req) {
     throw new HttpError(400, "Некорректный id");
   }
   return id;
-}
-
-// ---------- Supabase: клиент от имени пользователя ----------
-
-function bearerToken(req) {
-  const header = req.headers.authorization || "";
-  const [scheme, token] = header.split(" ");
-  return scheme?.toLowerCase() === "bearer" && token ? token.trim() : "";
-}
-
-// Если токен передан, запросы идут от имени пользователя и RLS видит
-// auth.uid(). Без токена остаётся анонимный клиент — тогда RLS-политика
-// сама решит, можно ли читать/изменять строку.
-function getDb(req) {
-  const token = bearerToken(req);
-  return (token && forUserTask(token)) || supabase_task;
-}
-
-// userId из access_token нужен, только если клиент не прислал user_id.
-// Токен всё равно проверяет сама база (RLS), поэтому декодирование без
-// проверки подписи здесь безопасно.
-function userIdFromToken(token) {
-  try {
-    const payload = JSON.parse(
-      Buffer.from(token.split(".")[1], "base64url").toString("utf8")
-    );
-    return payload.sub || null;
-  } catch {
-    return null;
-  }
-}
-
-function insertUser(req) {
-  const fromBody = String(req.body?.user_id ?? "").trim();
-  if (fromBody) return fromBody;
-  return userIdFromToken(bearerToken(req));
 }
 
 // ---------- ошибки Supabase ----------
@@ -176,11 +149,12 @@ function throwIfError(error, fallback = "Ошибка Supabase") {
 
 function createCrudRouter({ table, fields, label, select = "*", map = (row) => row }) {
   const router = express.Router();
+  router.use(requireUser);
 
   router.get(
     "/",
     asyncHandler(async (_req, res) => {
-      const { data, error } = await supabase_task
+      const { data, error } = await publicDb
         .from(table)
         .select(select)
         .order("id");
@@ -193,7 +167,7 @@ function createCrudRouter({ table, fields, label, select = "*", map = (row) => r
     "/:id",
     asyncHandler(async (req, res) => {
       const id = parseId(req);
-      const { data, error } = await supabase_task
+      const { data, error } = await publicDb
         .from(table)
         .select(select)
         .eq("id", id)
@@ -208,15 +182,15 @@ function createCrudRouter({ table, fields, label, select = "*", map = (row) => r
     "/",
     asyncHandler(async (req, res) => {
       const payload = payloadFromBody(req.body, fields);
-      const userId = insertUser(req);
-      if (userId) payload.user_id = userId;
+      payload.user_id = req.userId;
 
-      const { data, error } = await getDb(req)
+      const { data, error } = await req.db
         .from(table)
-        .insert([payload])
-        .select(select);
+        .insert(payload)
+        .select(select)
+        .single();
       throwIfError(error, `Не удалось добавить запись (${table})`);
-      res.status(201).json(map(data?.[0] ?? payload));
+      res.status(201).json(map(data));
     })
   );
 
@@ -226,10 +200,11 @@ function createCrudRouter({ table, fields, label, select = "*", map = (row) => r
       const id = parseId(req);
       const payload = payloadFromBody(req.body, fields);
 
-      const { data, error } = await getDb(req)
+      const { data, error } = await req.db
         .from(table)
         .update(payload)
         .eq("id", id)
+        .eq("user_id", req.userId)
         .select(select);
       throwIfError(error, `Не удалось изменить запись (${table})`);
       if (!data?.length) {
@@ -244,10 +219,11 @@ function createCrudRouter({ table, fields, label, select = "*", map = (row) => r
     asyncHandler(async (req, res) => {
       const id = parseId(req);
 
-      const { data, error } = await getDb(req)
+      const { data, error } = await req.db
         .from(table)
         .delete()
         .eq("id", id)
+        .eq("user_id", req.userId)
         .select(select);
       throwIfError(error, `Не удалось удалить запись (${table})`);
       if (!data?.length) {
@@ -289,11 +265,12 @@ const trainersRouter = createCrudRouter({
 // Вместо "голых" внешних ключей Supabase отдаёт связанные названия через
 // вложенный select. Поля переименовываем так же, как в прежнем JOIN.
 const SCHEDULE_SELECT =
-  "id,workout_id,trains(name),trainer_id,trainers(name),time,room";
+  "id,user_id,workout_id,trains(name),trainer_id,trainers(name),time,room";
 
 function mapSchedule(row) {
   return {
     id: row.id,
+    user_id: row.user_id,
     workout_id: row.workout_id,
     workout_name: row.trains?.name ?? null,
     trainer_id: row.trainer_id,
@@ -342,13 +319,6 @@ app.use((err, _req, res, _next) => {
 });
 
 // ---------- запуск ----------
-
-if (!supabase_task) {
-  console.error(
-    "Не заданы SUPABASE_URL_TASK и SUPABASE_PUBLISHABLE_KEY_TASK в .env — сервер не может подключиться к Supabase."
-  );
-  process.exit(1);
-}
 
 app.listen(PORT, () => {
   console.log(

@@ -1,3 +1,4 @@
+import { AccountMenu, AuthPage, AuthProvider, useUser, writeOptions } from "./Auth.jsx";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import Header from "./components/Header.jsx";
@@ -154,17 +155,17 @@ function useCrud(path) {
   }, [refresh]);
 
   async function create(values) {
-    await api(path, { method: "POST", body: JSON.stringify(values) });
+    await api(path, await writeOptions("POST", values));
     await refresh();
   }
 
   async function update(id, values) {
-    await api(`${path}/${id}`, { method: "PUT", body: JSON.stringify(values) });
+    await api(`${path}/${id}`, await writeOptions("PUT", values));
     await refresh();
   }
 
   async function remove(id) {
-    await api(`${path}/${id}`, { method: "DELETE" });
+    await api(`${path}/${id}`, await writeOptions("DELETE"));
     await refresh();
   }
 
@@ -303,6 +304,8 @@ function FieldInput({ field, value, onChange }) {
 }
 
 function EntityPage({ title, description, path, fields, empty, columns, hint }) {
+  const user = useUser();
+  const owns = (item) => Boolean(user && item.user_id === user.id);
   const { items, loading, error, refresh, create, update, remove } = useCrud(path);
   const [form, setForm] = useState(empty);
   const [editingId, setEditingId] = useState(null);
@@ -363,23 +366,25 @@ function EntityPage({ title, description, path, fields, empty, columns, hint }) 
 
       {hint && <p className="catalog-note">{hint}</p>}
 
-      <section className="admin-card">
-        <h3>Добавить запись</h3>
-        <form className="admin-form" onSubmit={handleAdd}>
-          {fields.map((field) => (
-            <FieldInput
-              key={field.name}
-              field={field}
-              value={form[field.name]}
-              onChange={changeForm}
-            />
-          ))}
-          <button type="submit" className="btn">
-            Добавить
-          </button>
-        </form>
-        {actionError && <p className="status-error">{actionError}</p>}
-      </section>
+      {user ? (
+        <section className="admin-card">
+          <h3>Добавить запись</h3>
+          <form className="admin-form" onSubmit={handleAdd}>
+            {fields.map((field) => (
+              <FieldInput
+                key={field.name}
+                field={field}
+                value={form[field.name]}
+                onChange={changeForm}
+              />
+            ))}
+            <button type="submit" className="btn">
+              Добавить
+            </button>
+          </form>
+          {actionError && <p className="status-error">{actionError}</p>}
+        </section>
+      ) : <p className="auth-hint"><Link to="/login">Войдите</Link>, чтобы добавлять записи.</p>}
 
       <section className="admin-card">
         <h3>Список</h3>
@@ -404,12 +409,12 @@ function EntityPage({ title, description, path, fields, empty, columns, hint }) 
                   {columns.map((column) => (
                     <th key={column.name}>{column.label}</th>
                   ))}
-                  <th>Действия</th>
+                  {user && <th>Действия</th>}
                 </tr>
               </thead>
               <tbody>
                 {items.map((item) =>
-                  editingId === item.id ? (
+                  owns(item) && editingId === item.id ? (
                     <tr key={item.id}>
                       {fields.map((field) => (
                         <td key={field.name}>
@@ -446,22 +451,28 @@ function EntityPage({ title, description, path, fields, empty, columns, hint }) 
                             : item[column.name]}
                         </td>
                       ))}
-                      <td className="admin-actions">
-                        <button
-                          type="button"
-                          className="btn btn--small btn--ghost"
-                          onClick={() => startEdit(item)}
-                        >
-                          Изменить
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn--small btn--danger"
-                          onClick={() => handleDelete(item.id)}
-                        >
-                          Удалить
-                        </button>
-                      </td>
+                      {user && (
+                        <td>
+                          {owns(item) && (
+                            <div className="admin-actions">
+                              <button
+                                type="button"
+                                className="btn btn--small btn--ghost"
+                                onClick={() => startEdit(item)}
+                              >
+                                Изменить
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn--small btn--danger"
+                                onClick={() => handleDelete(item.id)}
+                              >
+                                Удалить
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      )}
                     </tr>
                   )
                 )}
@@ -659,7 +670,7 @@ function NotFoundPage() {
   );
 }
 
-export function App() {
+function GameZone() {
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -947,6 +958,7 @@ export function App() {
       <ScrollUI />
 
       <Header
+        account={<AccountMenu />}
         title="GameZone"
         navItems={NAV_ITEMS}
         activeItem={activeItem}
@@ -1029,6 +1041,8 @@ export function App() {
         <Route path="/services" element={<ServicesAdminPage />} />
         <Route path="/game-services" element={<GameServicesAdminPage />} />
 
+        <Route path="/login" element={<AuthPage key="login" />} />
+        <Route path="/register" element={<AuthPage key="register" register />} />
         <Route path="*" element={<NotFoundPage />} />
       </Routes>
 
@@ -1063,6 +1077,10 @@ export function App() {
       </Modal>
     </>
   );
+}
+
+export function App() {
+  return <AuthProvider><GameZone /></AuthProvider>;
 }
 
 export default App;
