@@ -1,38 +1,18 @@
-// server.js — API итогового приложения GameZone (ЛР6).
+// server.js — API итогового приложения GameZone (ЛР7).
 //
 // Два независимых объекта: games (каталог игр) и services (услуги клуба).
 // Дополнительно — game_services (связка «игра входит в услугу») с двумя
-// внешними ключами и JOIN-запросами.
+// внешними ключами.
 //
-// Настройки подключения — как заготовка в task.js: параметры PG берутся
-// из .env, но имя базы для itog фиксированное (gamezone_db).
-// Все запросы к PostgreSQL параметризованы: $1, $2, ...
+// Данные хранятся в облачной базе Supabase (проект ITOG). Все операции идут
+// через @supabase/supabase-js: чтение — анонимным клиентом, запись — клиентом
+// от имени пользователя (Bearer-токен), чтобы RLS проверял auth.uid() = user_id.
 
 import express from "express";
 import cors from "cors";
-import pg from "pg";
-import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-
-// Загружаем .env из папки с server.js (Node 20.12+ / 21.7+).
-// Переменные, уже заданные в окружении, имеют приоритет над файлом.
-const envPath = resolve(dirname(fileURLToPath(import.meta.url)), ".env");
-if (existsSync(envPath)) {
-  process.loadEnvFile(envPath);
-}
-
-const { Pool } = pg;
+import { supabase_itog, forUserItog } from "./supabaseClient.js";
 
 const PORT = Number(process.env.PORT) || 3000;
-
-const pool = new Pool({
-  host: process.env.PGHOST || "localhost",
-  port: Number(process.env.PGPORT) || 5432,
-  database: process.env.PGDATABASE_ITOG,
-  user: process.env.PGUSER || "postgres",
-  password: process.env.PGPASSWORD || "",
-});
 
 const app = express();
 app.use(cors());
@@ -123,8 +103,13 @@ function parseValue(type, raw, field) {
   throw new HttpError(500, `Неизвестный тип поля "${type}"`);
 }
 
-function valuesFromBody(body, fields) {
-  return fields.map(({ name, type }) => parseValue(type, body?.[name], name));
+// Объект для insert/update: ключи совпадают с колонками Supabase.
+function payloadFromBody(body, fields) {
+  const payload = {};
+  for (const { name, type } of fields) {
+    payload[name] = parseValue(type, body?.[name], name);
+  }
+  return payload;
 }
 
 function parseId(req) {
@@ -135,62 +120,79 @@ function parseId(req) {
   return id;
 }
 
-// ---------- создание таблиц ----------
+// ---------- Supabase: клиент от имени пользователя ----------
 
-async function initDb() {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS games (
-      id SERIAL PRIMARY KEY,
-      title VARCHAR(100) NOT NULL UNIQUE,
-      genre VARCHAR(30) NOT NULL,
-      price INTEGER NOT NULL CHECK (price >= 0),
-      rating NUMERIC(3,1) NOT NULL CHECK (rating BETWEEN 0 AND 5),
-      match_format VARCHAR(20) NOT NULL,
-      is_hot BOOLEAN NOT NULL DEFAULT FALSE
-    );
-  `);
-
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS services (
-      id SERIAL PRIMARY KEY,
-      title VARCHAR(100) NOT NULL,
-      icon VARCHAR(30) NOT NULL,
-      description TEXT NOT NULL,
-      price INTEGER NOT NULL CHECK (price >= 0),
-      duration_min INTEGER NOT NULL,
-      is_active BOOLEAN NOT NULL DEFAULT TRUE
-    );
-  `);
-
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS game_services (
-      id SERIAL PRIMARY KEY,
-      game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
-      service_id INTEGER NOT NULL REFERENCES services(id) ON DELETE CASCADE,
-      session_time TIME NOT NULL,
-      room VARCHAR(100) NOT NULL
-    );
-  `);
+function bearerToken(req) {
+  const header = req.headers.authorization || "";
+  const [scheme, token] = header.split(" ");
+  return scheme?.toLowerCase() === "bearer" && token ? token.trim() : "";
 }
 
-// ---------- универсальный CRUD-роутер ----------
-// Имена таблиц/колонок берутся только из констант этого файла,
-// поэтому их подстановка в SQL безопасна. Значения идут через $1, $2, ...
+// Если токен передан, запросы идут от имени пользователя и RLS видит
+// auth.uid(). Без токена остаётся анонимный клиент — тогда RLS-политика
+// сама решит, можно ли читать/изменять строку.
+function getDb(req) {
+  const token = bearerToken(req);
+  return (token && forUserItog(token)) || supabase_itog;
+}
 
-function createCrudRouter({ table, fields, listSql, getSql }) {
+// userId из access_token нужен, только если клиент не прислал user_id.
+// Токен всё равно проверяет сама база (RLS), поэтому декодирование без
+// проверки подписи здесь безопасно.
+function userIdFromToken(token) {
+  try {
+    const payload = JSON.parse(
+      Buffer.from(token.split(".")[1], "base64url").toString("utf8")
+    );
+    return payload.sub || null;
+  } catch {
+    return null;
+  }
+}
+
+function insertUser(req) {
+  const fromBody = String(req.body?.user_id ?? "").trim();
+  if (fromBody) return fromBody;
+  return userIdFromToken(bearerToken(req));
+}
+
+// ---------- ошибки Supabase ----------
+
+function supabaseStatus(code) {
+  if (code === "23505") return 409; // нарушение UNIQUE
+  if (code === "42501") return 403; // RLS: недостаточно прав
+  if (["23503", "23514", "22P02", "22007", "22001", "PGRST204"].includes(code)) {
+    return 400; // FK / CHECK / тип / длина / неизвестная колонка
+  }
+  return 500;
+}
+
+function throwIfError(error, fallback = "Ошибка Supabase") {
+  if (!error) return;
+  const err = new Error(error.message || fallback);
+  err.status = supabaseStatus(error.code);
+  err.code = error.code;
+  err.details = error.details;
+  err.hint = error.hint;
+  // Сообщение Supabase полезно в ответе API (например, нарушение RLS).
+  err.expose = true;
+  throw err;
+}
+
+// ---------- универсальный CRUD-роутер поверх Supabase ----------
+
+function createCrudRouter({ table, fields, label, select = "*", map = (row) => row }) {
   const router = express.Router();
-  const names = fields.map((field) => field.name);
-  const columns = names.join(", ");
-  const placeholders = names.map((_, index) => `$${index + 1}`).join(", ");
-  const assignments = names
-    .map((name, index) => `${name} = $${index + 1}`)
-    .join(", ");
 
   router.get(
     "/",
     asyncHandler(async (_req, res) => {
-      const { rows } = await pool.query(listSql ?? `SELECT * FROM ${table} ORDER BY id`);
-      res.json(rows);
+      const { data, error } = await supabase_itog
+        .from(table)
+        .select(select)
+        .order("id");
+      throwIfError(error, `Не удалось получить список (${table})`);
+      res.json((data ?? []).map(map));
     })
   );
 
@@ -198,24 +200,30 @@ function createCrudRouter({ table, fields, listSql, getSql }) {
     "/:id",
     asyncHandler(async (req, res) => {
       const id = parseId(req);
-      const { rows } = await pool.query(
-        getSql ?? `SELECT * FROM ${table} WHERE id = $1`,
-        [id]
-      );
-      if (!rows[0]) throw new HttpError(404, `Запись с id=${id} не найдена`);
-      res.json(rows[0]);
+      const { data, error } = await supabase_itog
+        .from(table)
+        .select(select)
+        .eq("id", id)
+        .maybeSingle();
+      throwIfError(error, `Не удалось получить запись (${table})`);
+      if (!data) throw new HttpError(404, `${label}: запись с id=${id} не найдена`);
+      res.json(map(data));
     })
   );
 
   router.post(
     "/",
     asyncHandler(async (req, res) => {
-      const values = valuesFromBody(req.body, fields);
-      const { rows } = await pool.query(
-        `INSERT INTO ${table} (${columns}) VALUES (${placeholders}) RETURNING *`,
-        values
-      );
-      res.status(201).json(rows[0]);
+      const payload = payloadFromBody(req.body, fields);
+      const userId = insertUser(req);
+      if (userId) payload.user_id = userId;
+
+      const { data, error } = await getDb(req)
+        .from(table)
+        .insert([payload])
+        .select(select);
+      throwIfError(error, `Не удалось добавить запись (${table})`);
+      res.status(201).json(map(data?.[0] ?? payload));
     })
   );
 
@@ -223,13 +231,18 @@ function createCrudRouter({ table, fields, listSql, getSql }) {
     "/:id",
     asyncHandler(async (req, res) => {
       const id = parseId(req);
-      const values = valuesFromBody(req.body, fields);
-      const { rows } = await pool.query(
-        `UPDATE ${table} SET ${assignments} WHERE id = $${fields.length + 1} RETURNING *`,
-        [...values, id]
-      );
-      if (!rows[0]) throw new HttpError(404, `Запись с id=${id} не найдена`);
-      res.json(rows[0]);
+      const payload = payloadFromBody(req.body, fields);
+
+      const { data, error } = await getDb(req)
+        .from(table)
+        .update(payload)
+        .eq("id", id)
+        .select(select);
+      throwIfError(error, `Не удалось изменить запись (${table})`);
+      if (!data?.length) {
+        throw new HttpError(404, `${label}: запись с id=${id} не найдена`);
+      }
+      res.json(map(data[0]));
     })
   );
 
@@ -237,12 +250,17 @@ function createCrudRouter({ table, fields, listSql, getSql }) {
     "/:id",
     asyncHandler(async (req, res) => {
       const id = parseId(req);
-      const { rows } = await pool.query(
-        `DELETE FROM ${table} WHERE id = $1 RETURNING *`,
-        [id]
-      );
-      if (!rows[0]) throw new HttpError(404, `Запись с id=${id} не найдена`);
-      res.json(rows[0]);
+
+      const { data, error } = await getDb(req)
+        .from(table)
+        .delete()
+        .eq("id", id)
+        .select(select);
+      throwIfError(error, `Не удалось удалить запись (${table})`);
+      if (!data?.length) {
+        throw new HttpError(404, `${label}: запись с id=${id} не найдена`);
+      }
+      res.json(map(data[0]));
     })
   );
 
@@ -251,32 +269,44 @@ function createCrudRouter({ table, fields, listSql, getSql }) {
 
 // ---------- объект 1: игры ----------
 
-const gamesRouter = createCrudRouter({ table: "games", fields: GAME_FIELDS });
+const gamesRouter = createCrudRouter({
+  table: "games",
+  fields: GAME_FIELDS,
+  label: "Игра",
+});
 
 // ---------- объект 2: услуги ----------
 
-const servicesRouter = createCrudRouter({ table: "services", fields: SERVICE_FIELDS });
+const servicesRouter = createCrudRouter({
+  table: "services",
+  fields: SERVICE_FIELDS,
+  label: "Услуга",
+});
 
 // ---------- бонус: связка игр и услуг ----------
 
-const GAME_SERVICE_SELECT = `
-  SELECT gs.id,
-         gs.game_id,
-         g.title AS game_title,
-         gs.service_id,
-         s.title AS service_title,
-         gs.session_time,
-         gs.room
-  FROM game_services AS gs
-  JOIN games AS g ON g.id = gs.game_id
-  JOIN services AS s ON s.id = gs.service_id
-`;
+// Вложенный select заменяет JOIN и возвращает названия игры и услуги.
+const GAME_SERVICE_SELECT =
+  "id,game_id,games(title),service_id,services(title),session_time,room";
+
+function mapGameService(row) {
+  return {
+    id: row.id,
+    game_id: row.game_id,
+    game_title: row.games?.title ?? null,
+    service_id: row.service_id,
+    service_title: row.services?.title ?? null,
+    session_time: row.session_time,
+    room: row.room,
+  };
+}
 
 const gameServicesRouter = createCrudRouter({
   table: "game_services",
   fields: GAME_SERVICE_FIELDS,
-  listSql: `${GAME_SERVICE_SELECT} ORDER BY gs.id`,
-  getSql: `${GAME_SERVICE_SELECT} WHERE gs.id = $1`,
+  label: "Связка",
+  select: GAME_SERVICE_SELECT,
+  map: mapGameService,
 });
 
 // ---------- подключение маршрутов ----------
@@ -301,28 +331,24 @@ app.use((_req, res) => {
 });
 
 app.use((err, _req, res, _next) => {
-  let status = err.status || 500;
-
-  // типичные ошибки PostgreSQL: нарушение UNIQUE / FK / CHECK / неверный тип
-  if (!err.status && ["23505", "23503", "23514", "22P02", "22007"].includes(err.code)) {
-    status = err.code === "23505" ? 409 : 400;
-  }
-  if (status === 500) console.error(err);
-
+  const status = err.status || 500;
+  if (status >= 500) console.error(err);
   res.status(status).json({
-    error: status === 500 ? "Внутренняя ошибка сервера" : err.message,
+    // Ошибки Supabase помечены expose: их сообщение полезно пользователю.
+    error:
+      status >= 500 && !err.expose ? "Внутренняя ошибка сервера" : err.message,
   });
 });
 
 // ---------- запуск ----------
 
-initDb()
-  .then(() => {
-    app.listen(PORT, () => {
-      console.log(`Сервер GameZone запущен на http://localhost:${PORT}`);
-    });
-  })
-  .catch((err) => {
-    console.error("Ошибка инициализации базы данных:", err);
-    process.exit(1);
-  });
+if (!supabase_itog) {
+  console.error(
+    "Не заданы SUPABASE_URL_ITOG и SUPABASE_PUBLISHABLE_KEY_ITOG в .env — сервер GameZone не может подключиться к Supabase."
+  );
+  process.exit(1);
+}
+
+app.listen(PORT, () => {
+  console.log(`Сервер GameZone запущен на http://localhost:${PORT}`);
+});
