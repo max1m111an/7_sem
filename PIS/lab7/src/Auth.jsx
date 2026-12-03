@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, NavLink, useNavigate } from "react-router-dom";
 import { createClient } from "@supabase/supabase-js";
 
 const url = import.meta.env.VITE_SUPABASE_URL;
@@ -55,8 +55,8 @@ export function AccountMenu() {
       <span title={user.email}>{user.email}</span>
       <button type="button" onClick={logout}>Выйти</button>
     </> : <>
-      <Link to="/login">Войти</Link>
-      <Link to="/register">Регистрация</Link>
+      <NavLink to="/login">Войти</NavLink>
+      <NavLink to="/register">Регистрация</NavLink>
     </>}
     {error && <span role="alert">{error}</span>}
   </div>;

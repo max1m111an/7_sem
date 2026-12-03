@@ -674,7 +674,11 @@ function GameZone() {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const [activeItem, setActiveItem] = useState(NAV_ITEMS[0].label);
+  // На /login, /register и 404 пункта основного меню нет — активной должна
+  // оставаться только соответствующая ссылка в блоке аккаунта.
+  const [activeItem, setActiveItem] = useState(
+    () => NAV_ITEMS.find((nav) => nav.to === location.pathname)?.label ?? null
+  );
 
   const [selectedFeatureIds, setSelectedFeatureIds] = useState([]);
   const [favorites, setFavorites] = useLocalStorage("gamezone-favorites", []);
@@ -801,7 +805,11 @@ function GameZone() {
       const hash = location.hash.replace("#", "");
       const item = NAV_ITEMS.find((nav) => nav.target === hash);
       setActiveItem(item ? item.label : "Главная");
+      return;
     }
+
+    // /login, /register, /404: снимаем подсветку с основного меню.
+    setActiveItem(null);
   }, [location.pathname, location.hash]);
 
   // Если открыли адрес с хэшем (например, /#catalog), прокручиваем к секции.

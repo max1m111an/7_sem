@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import Icon from "./Icon.jsx";
 
 // Часы обновляются раз в секунду — переиспользуем один форматтер.
@@ -18,6 +18,7 @@ function Header({
   favoritesCount,
   onFavoritesClick,
 }) {
+  const location = useLocation();
   const [now, setNow] = useState(() => new Date());
   const [isScrolled, setIsScrolled] = useState(false);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
@@ -68,7 +69,8 @@ function Header({
     measure();
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
-  }, [activeItem, isMenuOpen]);
+    // pathname нужен, чтобы ползунок переезжал на «Войти»/«Регистрация».
+  }, [activeItem, isMenuOpen, location.pathname]);
 
   useEffect(() => {
     if (!isMenuOpen) return undefined;
