@@ -6,7 +6,7 @@ pub const BORDER: Color32 = Color32::from_rgb(57, 61, 69);
 pub const MUTED: Color32 = Color32::from_rgb(166, 172, 181);
 pub const TEXT: Color32 = Color32::from_rgb(240, 239, 234);
 pub const AMBER: Color32 = Color32::from_rgb(250, 188, 85);
-const DARK_TEXT: Color32 = Color32::from_rgb(35, 29, 20);
+pub const DARK_TEXT: Color32 = Color32::from_rgb(35, 29, 20);
 const SERIES_COLORS: [Color32; 8] = [
     AMBER,
     Color32::from_rgb(102, 204, 221),
@@ -67,6 +67,28 @@ fn integer_tick_step(max: f64) -> f64 {
         10.0
     };
     (nice * magnitude).max(1.0)
+}
+
+/// Шаг подписей по оси X: подбираем «круглый» интервал, чтобы на графике
+/// было около 6–8 отметок, но не реже чем через 1–2 единицы для малых
+/// диапазонов вроде числа каналов.
+fn x_tick_step(max: f64) -> f64 {
+    if !(max > 0.0) {
+        return 1.0;
+    }
+    let raw = (max / 8.0).max(f64::EPSILON);
+    let magnitude = 10f64.powf(raw.log10().floor());
+    let normalized = raw / magnitude;
+    let nice = if normalized <= 1.0 {
+        1.0
+    } else if normalized <= 2.0 {
+        2.0
+    } else if normalized <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    nice * magnitude
 }
 
 pub fn primary(title: &str) -> egui::Button<'_> {
@@ -161,15 +183,17 @@ pub fn draw_chart(ui: &mut Ui, lines: &[Line], steps: bool, x_label: &str, y_lab
             MUTED,
         );
     }
-    for tick in 0..=4 {
-        let fraction = tick as f64 / 4.0;
+    let x_step = x_tick_step(x_scale);
+    let x_ticks = (x_scale / x_step).floor() as usize;
+    for tick in 0..=x_ticks {
+        let value = tick as f64 * x_step;
         painter.text(
             Pos2::new(
-                plot.left() + fraction as f32 * plot.width(),
+                plot.left() + (value / x_scale) as f32 * plot.width(),
                 plot.bottom() + 5.0,
             ),
             Align2::CENTER_TOP,
-            format_number(x_scale * fraction),
+            format_number(value),
             FontId::monospace(10.0),
             MUTED,
         );
@@ -205,5 +229,23 @@ pub fn draw_chart(ui: &mut Ui, lines: &[Line], steps: bool, x_label: &str, y_lab
         if path.len() > 1 {
             painter.add(Shape::line(path, Stroke::new(2.0_f32, color)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::x_tick_step;
+
+    #[test]
+    fn x_ticks_are_dense_for_channel_counts() {
+        assert_eq!(x_tick_step(12.0), 2.0);
+        assert_eq!(x_tick_step(5.0), 1.0);
+        assert!(x_tick_step(60.0) <= 10.0);
+    }
+
+    #[test]
+    fn x_ticks_support_fractional_ranges() {
+        assert!((x_tick_step(0.6) - 0.1).abs() < 1e-12);
+        assert!((x_tick_step(0.5) - 0.1).abs() < 1e-12);
     }
 }

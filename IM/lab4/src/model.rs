@@ -202,6 +202,7 @@ pub struct SeriesPoint {
 pub struct Series {
     pub by_rate: Vec<SeriesPoint>,
     pub by_service: Vec<SeriesPoint>,
+    pub by_channels: Vec<SeriesPoint>,
     pub settings: Settings,
 }
 
@@ -270,7 +271,8 @@ pub struct DynamicRun {
 /// Прогоняет серию смен, меняя по одному параметру.
 ///
 /// В первой серии меняется интенсивность входного потока λ, во второй —
-/// интенсивность обслуживания μ. Остальные параметры берутся из `settings`.
+/// интенсивность обслуживания μ, в третьей — число каналов n от 1 до 12.
+/// Остальные параметры берутся из `settings`.
 pub fn sweep(
     settings: Settings,
     rates: (f64, f64),
@@ -318,9 +320,27 @@ pub fn sweep(
             metrics: run.metrics,
         });
     }
+    let mut by_channels = Vec::with_capacity(MAX_CHANNELS);
+    let base_mean = settings.mean * multiplier;
+    for channel_count in 1..=MAX_CHANNELS {
+        let mut point = Settings {
+            channel_count,
+            ..settings
+        };
+        // Средняя интенсивность обслуживания μ остаётся такой же, как в
+        // настройках, даже если у постов разные множители длительности.
+        point.mean = base_mean / point.mean_multiplier();
+        let parts = generate(point).map_err(|error| format!("n = {channel_count}: {error}"))?;
+        let run = simulate(&parts, point, false);
+        by_channels.push(SeriesPoint {
+            x: channel_count as f64,
+            metrics: run.metrics,
+        });
+    }
     Ok(Series {
         by_rate,
         by_service,
+        by_channels,
         settings,
     })
 }
@@ -845,10 +865,31 @@ mod tests {
         let series = sweep(settings, (0.0, 20.0), (5.0, 25.0), 5).unwrap();
         assert_eq!(series.by_rate.len(), 5);
         assert_eq!(series.by_service.len(), 5);
+        assert_eq!(series.by_channels.len(), MAX_CHANNELS);
         assert_eq!(series.by_rate[0].x, 0.0);
         assert_eq!(series.by_rate[4].x, 20.0);
         assert!((series.by_service[0].x - 5.0).abs() < 1e-9);
         assert!((series.by_service[4].x - 25.0).abs() < 1e-9);
+        assert_eq!(series.by_channels[0].x, 1.0);
+        assert_eq!(series.by_channels[11].x, MAX_CHANNELS as f64);
+    }
+
+    #[test]
+    fn sweep_channels_changes_throughput() {
+        let settings = Settings {
+            rate: 30.0,
+            shift: 60.0,
+            capacity: 0,
+            flow: Flow::Regular,
+            duration: Duration::Fixed,
+            mean: 4.0,
+            seed: 1,
+            ..Settings::default()
+        };
+        let series = sweep(settings, (10.0, 20.0), (5.0, 25.0), 3).unwrap();
+        let single = series.by_channels[0].metrics.completed;
+        let parallel = series.by_channels[MAX_CHANNELS - 1].metrics.completed;
+        assert!(parallel > single);
     }
 
     #[test]

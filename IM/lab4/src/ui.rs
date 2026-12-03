@@ -343,13 +343,7 @@ impl WarehouseApp {
                     self.receiver = None;
                 }
                 Ok(Message::Series(series)) => {
-                    self.status(
-                        format!(
-                            "Серия рассчитана · {} точек на каждый график",
-                            series.by_rate.len()
-                        ),
-                        false,
-                    );
+                    self.status("Серия экспериментов рассчитана", false);
                     self.series = Some(series);
                     self.receiver = None;
                 }
@@ -402,11 +396,6 @@ impl WarehouseApp {
                     );
                     ui.separator();
                     ui.add_enabled_ui(self.receiver.is_none(), |ui| {
-                        ui.label(RichText::new("Режим работы").strong());
-                        pick(ui, "mode", &mut self.mode, Mode::ALL, Mode::label);
-                        ui.add_space(6.0);
-                        ui.separator();
-
                         ui.label(RichText::new("Условия эксперимента").strong());
                         slider_f64(
                             ui,
@@ -603,7 +592,7 @@ impl WarehouseApp {
                             ui.label(RichText::new("Серия экспериментов").strong());
                             ui.label(
                                 RichText::new(
-                                    "На графике по λ фиксируется текущая интенсивность обслуживания, на графике по μ — текущая λ.",
+                                    "На графике по λ фиксируется текущая интенсивность обслуживания, на графике по μ — текущая λ. График по числу каналов перебирает n от 1 до 12.",
                                 )
                                 .small()
                                 .color(MUTED),
@@ -960,8 +949,9 @@ impl WarehouseApp {
             ui.heading("Серия экспериментов");
             ui.label(
                 RichText::new(format!(
-                    "Каждый график построен по {} прогонам смены. Меняется только один параметр, остальные фиксированы.",
-                    series.by_rate.len()
+                    "Графики по λ и μ построены по {} прогонам смены, график по числу каналов — по {} прогонам. Меняется только один параметр, остальные фиксированы.",
+                    series.by_rate.len(),
+                    series.by_channels.len()
                 ))
                 .color(MUTED),
             );
@@ -1029,6 +1019,14 @@ impl WarehouseApp {
                 .filter_map(|point| metric.value(&point.metrics).map(|value| (point.x, value)))
                 .collect(),
         }];
+        let channel_lines = [Line {
+            label: String::new(),
+            values: series
+                .by_channels
+                .iter()
+                .filter_map(|point| metric.value(&point.metrics).map(|value| (point.x, value)))
+                .collect(),
+        }];
 
         ui.add_space(4.0);
         ui.heading("Зависимость от интенсивности входного потока");
@@ -1066,6 +1064,28 @@ impl WarehouseApp {
                 &service_lines,
                 false,
                 "Интенсивность обслуживания μ, дет./ч",
+                &format!("{}, {}", metric.label(), metric.unit()),
+            );
+        });
+
+        ui.add_space(4.0);
+        ui.heading("Зависимость от числа каналов");
+        ui.label(
+            RichText::new(format!(
+                "По оси X — n, каналов обслуживания. Перебираются значения от 1 до {}; λ = {} дет./ч и средняя μ = {} дет./ч, а также остальные параметры фиксированы.",
+                MAX_CHANNELS,
+                format_number(settings.rate),
+                format_number(service_rate),
+            ))
+            .color(MUTED),
+        );
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            draw_chart(
+                ui,
+                &channel_lines,
+                false,
+                "Число каналов обслуживания n, шт",
                 &format!("{}, {}", metric.label(), metric.unit()),
             );
         });
@@ -1324,6 +1344,12 @@ impl eframe::App for WarehouseApp {
                     ui.separator();
                     ui.label(RichText::new("Многоканальная СМО с очередью").color(MUTED));
                 });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let enabled = self.receiver.is_none();
+                    ui.add_enabled_ui(enabled, |ui| mode_tabs(ui, &mut self.mode));
+                });
             });
         egui::TopBottomPanel::bottom("status")
             .frame(
@@ -1411,6 +1437,27 @@ fn slider_u64(ui: &mut Ui, caption: &str, value: &mut u64, range: RangeInclusive
     ui.label(RichText::new(caption).color(MUTED));
     ui.add(egui::Slider::new(value, range));
     ui.add_space(2.0);
+}
+
+fn mode_tabs(ui: &mut Ui, selected: &mut Mode) {
+    for &mode in Mode::ALL {
+        let active = *selected == mode;
+        let text = RichText::new(mode.label()).strong().color(if active {
+            visuals::DARK_TEXT
+        } else {
+            MUTED
+        });
+        let button = egui::Button::new(text)
+            .fill(if active { AMBER } else { visuals::BACKGROUND })
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                if active { AMBER } else { visuals::BORDER },
+            ))
+            .corner_radius(6);
+        if ui.add(button).clicked() {
+            *selected = mode;
+        }
+    }
 }
 
 fn pick<T: Copy + PartialEq>(
