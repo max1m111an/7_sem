@@ -1,8 +1,0 @@
-[package]
-name = "warehouse_queue"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
-rand = "0.8.5"
