@@ -1,5 +1,8 @@
 use crate::{
-    model::{generate, simulate, Channel, Discipline, Duration, Flow, Run, Settings, MAX_CHANNELS},
+    model::{
+        generate, run_dynamic, simulate, sweep, Channel, Discipline, Duration, Dynamic, DynamicRun,
+        Flow, Metrics, Ramp, Run, Series, Settings, MAX_CHANNELS,
+    },
     visuals::{self, card, display, draw_chart, format_number, primary, Line, AMBER, MUTED},
 };
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -11,7 +14,118 @@ use std::{
 
 enum Message {
     Run(Run, Settings),
+    Series(Series),
+    Dynamic(DynamicRun),
     Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Single,
+    Series,
+    Dynamic,
+}
+
+impl Mode {
+    const ALL: &'static [Self] = &[Self::Single, Self::Series, Self::Dynamic];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Single => "Один прогон",
+            Self::Series => "Серия экспериментов",
+            Self::Dynamic => "Динамические интенсивности",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Metric {
+    Throughput,
+    MeanQueue,
+    MeanWait,
+    Refusal,
+    Utilization,
+}
+
+impl Metric {
+    const ALL: &'static [Self] = &[
+        Self::Throughput,
+        Self::MeanQueue,
+        Self::MeanWait,
+        Self::Refusal,
+        Self::Utilization,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Throughput => "Пропускная способность",
+            Self::MeanQueue => "Средняя длина очереди",
+            Self::MeanWait => "Среднее ожидание",
+            Self::Refusal => "Доля отказов",
+            Self::Utilization => "Загрузка постов",
+        }
+    }
+
+    fn unit(self) -> &'static str {
+        match self {
+            Self::Throughput => "дет./ч",
+            Self::MeanQueue => "деталей",
+            Self::MeanWait => "мин",
+            Self::Refusal | Self::Utilization => "%",
+        }
+    }
+
+    fn value(self, metrics: &Metrics) -> Option<f64> {
+        match self {
+            Self::Throughput => Some(metrics.throughput),
+            Self::MeanQueue => Some(metrics.mean_queue),
+            Self::MeanWait => metrics.wait,
+            Self::Refusal => metrics.refusal.map(|value| value * 100.0),
+            Self::Utilization => Some(metrics.utilization * 100.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SeriesForm {
+    lambda_min: f64,
+    lambda_max: f64,
+    service_min: f64,
+    service_max: f64,
+    points: usize,
+}
+
+impl Default for SeriesForm {
+    fn default() -> Self {
+        Self {
+            lambda_min: 0.0,
+            lambda_max: 60.0,
+            service_min: 1.0,
+            service_max: 60.0,
+            points: 24,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DynamicForm {
+    rate_start: f64,
+    rate_end: f64,
+    service_start: f64,
+    service_end: f64,
+    segments: usize,
+}
+
+impl Default for DynamicForm {
+    fn default() -> Self {
+        Self {
+            rate_start: 4.0,
+            rate_end: 20.0,
+            service_start: 16.0,
+            service_end: 8.0,
+            segments: 12,
+        }
+    }
 }
 
 struct Form {
@@ -83,8 +197,15 @@ impl Default for Form {
 
 pub struct WarehouseApp {
     form: Form,
+    mode: Mode,
+    metric: Metric,
+    series_form: SeriesForm,
+    dynamic_form: DynamicForm,
     run: Option<(Run, Settings)>,
+    series: Option<Series>,
+    dynamic: Option<DynamicRun>,
     queue_plot: Vec<Line>,
+    dynamic_queue_plot: Vec<Line>,
     receiver: Option<Receiver<Message>>,
     status: String,
     error: bool,
@@ -94,8 +215,15 @@ impl Default for WarehouseApp {
     fn default() -> Self {
         Self {
             form: Form::default(),
+            mode: Mode::Single,
+            metric: Metric::Throughput,
+            series_form: SeriesForm::default(),
+            dynamic_form: DynamicForm::default(),
             run: None,
+            series: None,
+            dynamic: None,
             queue_plot: Vec::new(),
+            dynamic_queue_plot: Vec::new(),
             receiver: None,
             status: "Готово к запуску".into(),
             error: false,
@@ -149,6 +277,53 @@ impl WarehouseApp {
         });
     }
 
+    fn start_series(&mut self, ctx: &egui::Context) {
+        let settings = self.form.settings();
+        if let Err(error) = settings.validate() {
+            self.status(error, true);
+            return;
+        }
+        let series = self.series_form;
+        self.launch(ctx, "parameter sweep", move || {
+            match sweep(
+                settings,
+                (series.lambda_min, series.lambda_max),
+                (series.service_min, series.service_max),
+                series.points,
+            ) {
+                Ok(series) => Message::Series(series),
+                Err(error) => Message::Error(error),
+            }
+        });
+    }
+
+    fn start_dynamic(&mut self, ctx: &egui::Context) {
+        let settings = self.form.settings();
+        if let Err(error) = settings.validate() {
+            self.status(error, true);
+            return;
+        }
+        let form = self.dynamic_form;
+        self.launch(ctx, "dynamic intensity run", move || {
+            let dynamic = Dynamic {
+                settings,
+                rate: Ramp {
+                    start: form.rate_start,
+                    end: form.rate_end,
+                },
+                service: Ramp {
+                    start: form.service_start,
+                    end: form.service_end,
+                },
+                segments: form.segments,
+            };
+            match run_dynamic(dynamic, true) {
+                Ok(run) => Message::Dynamic(run),
+                Err(error) => Message::Error(error),
+            }
+        });
+    }
+
     fn poll(&mut self) {
         while let Some(receiver) = self.receiver.as_ref() {
             match receiver.try_recv() {
@@ -165,6 +340,32 @@ impl WarehouseApp {
                         false,
                     );
                     self.run = Some((run, settings));
+                    self.receiver = None;
+                }
+                Ok(Message::Series(series)) => {
+                    self.status(
+                        format!(
+                            "Серия рассчитана · {} точек на каждый график",
+                            series.by_rate.len()
+                        ),
+                        false,
+                    );
+                    self.series = Some(series);
+                    self.receiver = None;
+                }
+                Ok(Message::Dynamic(mut result)) => {
+                    self.dynamic_queue_plot = vec![Line {
+                        label: String::new(),
+                        values: std::mem::take(&mut result.run.queue),
+                    }];
+                    self.status(
+                        format!(
+                            "Динамический прогон рассчитан · поступило {} деталей",
+                            result.run.metrics.arrived
+                        ),
+                        false,
+                    );
+                    self.dynamic = Some(result);
                     self.receiver = None;
                 }
                 Ok(Message::Error(error)) => {
@@ -201,6 +402,11 @@ impl WarehouseApp {
                     );
                     ui.separator();
                     ui.add_enabled_ui(self.receiver.is_none(), |ui| {
+                        ui.label(RichText::new("Режим работы").strong());
+                        pick(ui, "mode", &mut self.mode, Mode::ALL, Mode::label);
+                        ui.add_space(6.0);
+                        ui.separator();
+
                         ui.label(RichText::new("Условия эксперимента").strong());
                         slider_f64(
                             ui,
@@ -215,37 +421,75 @@ impl WarehouseApp {
                         ui.add_space(6.0);
                         ui.separator();
                         ui.label(RichText::new("Входной поток").strong());
-                        slider_f64(
-                            ui,
-                            "Интенсивность λ",
-                            &mut self.form.rate,
-                            0.0..=60.0,
-                            " дет./ч",
-                            1,
-                        );
+                        if self.mode == Mode::Dynamic {
+                            slider_f64(
+                                ui,
+                                "λ в начале смены",
+                                &mut self.dynamic_form.rate_start,
+                                0.0..=120.0,
+                                " дет./ч",
+                                1,
+                            );
+                            slider_f64(
+                                ui,
+                                "λ в конце смены",
+                                &mut self.dynamic_form.rate_end,
+                                0.0..=120.0,
+                                " дет./ч",
+                                1,
+                            );
+                        } else {
+                            slider_f64(
+                                ui,
+                                "Интенсивность λ",
+                                &mut self.form.rate,
+                                0.0..=60.0,
+                                " дет./ч",
+                                1,
+                            );
+                        }
                         ui.label(RichText::new("Статистика входного потока").color(MUTED));
                         pick(ui, "flow", &mut self.form.flow, Flow::ALL, Flow::label);
 
                         ui.add_space(6.0);
                         ui.separator();
                         ui.label(RichText::new("Поток обслуживания").strong());
-                        slider_f64(
-                            ui,
-                            "Среднее время обслуживания",
-                            &mut self.form.mean,
-                            0.5..=30.0,
-                            " мин",
-                            1,
-                        );
-                        let settings = self.form.settings();
-                        ui.label(
-                            RichText::new(format!(
-                                "Интенсивность обслуживания μ = {} дет./ч",
-                                format_number(settings.service_rate())
-                            ))
-                            .small()
-                            .color(MUTED),
-                        );
+                        if self.mode == Mode::Dynamic {
+                            slider_f64(
+                                ui,
+                                "μ в начале смены",
+                                &mut self.dynamic_form.service_start,
+                                0.5..=120.0,
+                                " дет./ч",
+                                1,
+                            );
+                            slider_f64(
+                                ui,
+                                "μ в конце смены",
+                                &mut self.dynamic_form.service_end,
+                                0.5..=120.0,
+                                " дет./ч",
+                                1,
+                            );
+                        } else {
+                            slider_f64(
+                                ui,
+                                "Среднее время обслуживания",
+                                &mut self.form.mean,
+                                0.5..=30.0,
+                                " мин",
+                                1,
+                            );
+                            let settings = self.form.settings();
+                            ui.label(
+                                RichText::new(format!(
+                                    "Интенсивность обслуживания μ = {} дет./ч",
+                                    format_number(settings.service_rate())
+                                ))
+                                .small()
+                                .color(MUTED),
+                            );
+                        }
                         ui.label(RichText::new("Распределение длительности").color(MUTED));
                         pick(
                             ui,
@@ -276,14 +520,29 @@ impl WarehouseApp {
                             Discipline::ALL,
                             Discipline::label,
                         );
-                        ui.label(
-                            RichText::new(format!(
-                                "Загрузка ρ = λ/(nμ) = {}",
-                                format_number(self.form.settings().load())
-                            ))
-                            //.small()
-                            .color(MUTED),
-                        );
+                        if self.mode == Mode::Dynamic {
+                            let channels = self.form.posts.len() as f64;
+                            let start = self.dynamic_form.rate_start
+                                / (channels * self.dynamic_form.service_start);
+                            let end = self.dynamic_form.rate_end
+                                / (channels * self.dynamic_form.service_end);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Загрузка ρ меняется: от {} до {}",
+                                    format_number(start),
+                                    format_number(end)
+                                ))
+                                .color(MUTED),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Загрузка ρ = λ/(nμ) = {}",
+                                    format_number(self.form.settings().load())
+                                ))
+                                .color(MUTED),
+                            );
+                        }
 
                         egui::CollapsingHeader::new("Настройка постов")
                             .default_open(false)
@@ -318,12 +577,101 @@ impl WarehouseApp {
                                 }
                             });
 
+                        if self.mode == Mode::Dynamic {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.label(RichText::new("Динамика интенсивностей").strong());
+                            ui.label(
+                                RichText::new(
+                                    "λ и μ меняются линейно от начала к концу смены. Модель разбивает смену на шаги и на каждом шаге использует текущие значения.",
+                                )
+                                .small()
+                                .color(MUTED),
+                            );
+                            slider_usize(
+                                ui,
+                                "Шагов профиля",
+                                &mut self.dynamic_form.segments,
+                                4..=60,
+                            );
+                            ui.add_space(3.0);
+                        }
+
+                        if self.mode == Mode::Series {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.label(RichText::new("Серия экспериментов").strong());
+                            ui.label(
+                                RichText::new(
+                                    "На графике по λ фиксируется текущая интенсивность обслуживания, на графике по μ — текущая λ.",
+                                )
+                                .small()
+                                .color(MUTED),
+                            );
+                            ui.label(RichText::new("Показатель на графиках").color(MUTED));
+                            pick(
+                                ui,
+                                "metric",
+                                &mut self.metric,
+                                Metric::ALL,
+                                Metric::label,
+                            );
+                            slider_usize(
+                                ui,
+                                "Точек на графике",
+                                &mut self.series_form.points,
+                                4..=40,
+                            );
+                            slider_f64(
+                                ui,
+                                "λ минимум, дет./ч",
+                                &mut self.series_form.lambda_min,
+                                0.0..=120.0,
+                                "",
+                                1,
+                            );
+                            slider_f64(
+                                ui,
+                                "λ максимум, дет./ч",
+                                &mut self.series_form.lambda_max,
+                                0.0..=120.0,
+                                "",
+                                1,
+                            );
+                            slider_f64(
+                                ui,
+                                "μ минимум, дет./ч",
+                                &mut self.series_form.service_min,
+                                0.5..=120.0,
+                                "",
+                                1,
+                            );
+                            slider_f64(
+                                ui,
+                                "μ максимум, дет./ч",
+                                &mut self.series_form.service_max,
+                                0.5..=120.0,
+                                "",
+                                1,
+                            );
+                            ui.add_space(3.0);
+                        }
+
                         ui.add_space(9.0);
+                        let caption = match self.mode {
+                            Mode::Single => "Запустить прогон",
+                            Mode::Series => "Построить графики",
+                            Mode::Dynamic => "Запустить динамический прогон",
+                        };
                         if ui
-                            .add_sized([ui.available_width(), 34.0], primary("Запустить прогон"))
+                            .add_sized([ui.available_width(), 34.0], primary(caption))
                             .clicked()
                         {
-                            self.start_run(ctx);
+                            match self.mode {
+                                Mode::Single => self.start_run(ctx),
+                                Mode::Series => self.start_series(ctx),
+                                Mode::Dynamic => self.start_dynamic(ctx),
+                            }
                         }
                     });
                 });
@@ -589,6 +937,371 @@ impl WarehouseApp {
             }
         });
     }
+
+    fn series_page(&mut self, ui: &mut Ui) {
+        let Some(series) = &self.series else {
+            card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.heading("Серия экспериментов не рассчитана");
+                ui.label(
+                    RichText::new(
+                        "Задайте диапазоны λ и μ справа, выберите показатель и нажмите «Построить графики».",
+                    )
+                    .color(MUTED),
+                );
+            });
+            return;
+        };
+        let metric = self.metric;
+        let settings = series.settings;
+        let service_rate = settings.service_rate();
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Серия экспериментов");
+            ui.label(
+                RichText::new(format!(
+                    "Каждый график построен по {} прогонам смены. Меняется только один параметр, остальные фиксированы.",
+                    series.by_rate.len()
+                ))
+                .color(MUTED),
+            );
+            egui::Grid::new("series_summary")
+                .num_columns(2)
+                .striped(true)
+                .spacing([18.0, 5.0])
+                .show(ui, |ui| {
+                    summary_row(
+                        ui,
+                        "Число каналов обслуживания n",
+                        settings.channel_count.to_string(),
+                    );
+                    summary_row(
+                        ui,
+                        "Интенсивность λ в настройках",
+                        format!("{} дет./ч", format_number(settings.rate)),
+                    );
+                    summary_row(
+                        ui,
+                        "Интенсивность μ в настройках",
+                        format!("{} дет./ч", format_number(service_rate)),
+                    );
+                    summary_row(ui, "Статистика входного потока", settings.flow.label());
+                    summary_row(
+                        ui,
+                        "Поток обслуживания",
+                        format!(
+                            "{}, среднее {} мин",
+                            settings.duration.label().to_lowercase(),
+                            format_number(settings.mean)
+                        ),
+                    );
+                    summary_row(
+                        ui,
+                        "Порядок обслуживания очереди",
+                        settings.discipline.label(),
+                    );
+                    summary_row(
+                        ui,
+                        "Вместимость очереди",
+                        format!("{} мест", settings.capacity),
+                    );
+                    summary_row(
+                        ui,
+                        "Длительность смены",
+                        format!("{} мин", format_number(settings.shift)),
+                    );
+                });
+        });
+
+        let lambda_lines = [Line {
+            label: String::new(),
+            values: series
+                .by_rate
+                .iter()
+                .filter_map(|point| metric.value(&point.metrics).map(|value| (point.x, value)))
+                .collect(),
+        }];
+        let service_lines = [Line {
+            label: String::new(),
+            values: series
+                .by_service
+                .iter()
+                .filter_map(|point| metric.value(&point.metrics).map(|value| (point.x, value)))
+                .collect(),
+        }];
+
+        ui.add_space(4.0);
+        ui.heading("Зависимость от интенсивности входного потока");
+        ui.label(
+            RichText::new(format!(
+                "По оси X — λ, дет./ч. Интенсивность обслуживания фиксирована на уровне μ = {} дет./ч.",
+                format_number(service_rate)
+            ))
+            .color(MUTED),
+        );
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            draw_chart(
+                ui,
+                &lambda_lines,
+                false,
+                "Интенсивность входного потока λ, дет./ч",
+                &format!("{}, {}", metric.label(), metric.unit()),
+            );
+        });
+
+        ui.add_space(4.0);
+        ui.heading("Зависимость от интенсивности обслуживания");
+        ui.label(
+            RichText::new(format!(
+                "По оси X — μ, дет./ч. Интенсивность входного потока фиксирована на уровне λ = {} дет./ч.",
+                format_number(settings.rate)
+            ))
+            .color(MUTED),
+        );
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            draw_chart(
+                ui,
+                &service_lines,
+                false,
+                "Интенсивность обслуживания μ, дет./ч",
+                &format!("{}, {}", metric.label(), metric.unit()),
+            );
+        });
+    }
+
+    fn dynamic_page(&mut self, ui: &mut Ui) {
+        let Some(result) = &self.dynamic else {
+            card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.heading("Динамический прогон не рассчитан");
+                ui.label(
+                    RichText::new(
+                        "Выберите режим «Динамические интенсивности», задайте профили λ и μ и запустите прогон.",
+                    )
+                    .color(MUTED),
+                );
+            });
+            return;
+        };
+        let run = &result.run;
+        let dynamic = &result.dynamic;
+        let settings = dynamic.settings;
+        let metrics = &run.metrics;
+        let refusal = metrics.refusal.map(|value| value * 100.0);
+        let utilization = metrics.utilization * 100.0;
+
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Динамический прогон");
+            ui.label(
+                RichText::new(
+                    "Интенсивности входного потока и обслуживания линейно меняются внутри одной смены.",
+                )
+                .color(MUTED),
+            );
+            egui::Grid::new("dynamic_summary")
+                .num_columns(2)
+                .striped(true)
+                .spacing([18.0, 5.0])
+                .show(ui, |ui| {
+                    summary_row(
+                        ui,
+                        "Интенсивность λ",
+                        format!(
+                            "от {} до {} дет./ч",
+                            format_number(dynamic.rate.start),
+                            format_number(dynamic.rate.end)
+                        ),
+                    );
+                    summary_row(
+                        ui,
+                        "Интенсивность μ",
+                        format!(
+                            "от {} до {} дет./ч",
+                            format_number(dynamic.service.start),
+                            format_number(dynamic.service.end)
+                        ),
+                    );
+                    summary_row(ui, "Шагов профиля", dynamic.segments.to_string());
+                    summary_row(
+                        ui,
+                        "Число каналов обслуживания n",
+                        settings.channel_count.to_string(),
+                    );
+                    summary_row(ui, "Статистика входного потока", settings.flow.label());
+                    summary_row(
+                        ui,
+                        "Распределение длительности",
+                        settings.duration.label(),
+                    );
+                    summary_row(
+                        ui,
+                        "Порядок обслуживания очереди",
+                        settings.discipline.label(),
+                    );
+                    summary_row(
+                        ui,
+                        "Вместимость очереди",
+                        format!("{} мест", settings.capacity),
+                    );
+                    summary_row(
+                        ui,
+                        "Длительность смены",
+                        format!("{} мин", format_number(settings.shift)),
+                    );
+                });
+        });
+
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Пропускная способность системы")
+                    .small()
+                    .color(MUTED),
+            );
+            ui.label(
+                RichText::new(format!("{} дет./ч", format_number(metrics.throughput)))
+                    .monospace()
+                    .size(28.0)
+                    .color(AMBER),
+            );
+            ui.label(
+                RichText::new(
+                    "Фактический выпуск за смену при динамическом изменении интенсивностей.",
+                )
+                .small()
+                .color(MUTED),
+            );
+        });
+
+        ui.add_space(6.0);
+        ui.columns(4, |columns| {
+            stat_card(
+                &mut columns[0],
+                "Поступило, деталей",
+                metrics.arrived.to_string(),
+                "за смену",
+            );
+            stat_card(
+                &mut columns[1],
+                "Проверено, деталей",
+                metrics.completed.to_string(),
+                "успели пройти посты",
+            );
+            stat_card(
+                &mut columns[2],
+                "Отказов, деталей",
+                metrics.rejected.to_string(),
+                "не поместились в очередь",
+            );
+            stat_card(
+                &mut columns[3],
+                "Осталось, деталей",
+                metrics.remaining.to_string(),
+                "в очереди или на постах",
+            );
+        });
+        ui.columns(3, |columns| {
+            stat_card(
+                &mut columns[0],
+                "Средняя длина очереди",
+                display(Some(metrics.mean_queue)),
+                "среднее по времени за смену",
+            );
+            stat_card(
+                &mut columns[1],
+                "Среднее ожидание, мин",
+                display(metrics.wait),
+                "от прихода до начала проверки",
+            );
+            stat_card(
+                &mut columns[2],
+                "P95 ожидания, мин",
+                display(metrics.wait_p95),
+                "95% деталей ждали не дольше",
+            );
+        });
+        ui.columns(3, |columns| {
+            stat_card(
+                &mut columns[0],
+                "Пик очереди, деталей",
+                metrics.max_queue.to_string(),
+                "максимум одновременно в очереди",
+            );
+            stat_card(
+                &mut columns[1],
+                "Доля отказов, %",
+                display(refusal),
+                "среди поступивших деталей",
+            );
+            stat_card(
+                &mut columns[2],
+                "Средняя загрузка постов, %",
+                display(Some(utilization)),
+                "доля времени смены, когда посты заняты",
+            );
+        });
+
+        let profile = |value: &dyn Fn(f64) -> f64| {
+            let mut points = Vec::with_capacity(dynamic.segments * 2);
+            for index in 0..dynamic.segments {
+                let start = settings.shift * index as f64 / dynamic.segments as f64;
+                let end = settings.shift * (index + 1) as f64 / dynamic.segments as f64;
+                let sample = value((start + end) / 2.0);
+                points.push((start, sample));
+                points.push((end, sample));
+            }
+            points
+        };
+        let profile_lines = [
+            Line {
+                label: "λ(t)".into(),
+                values: profile(&|time| dynamic.rate.at(time, settings.shift)),
+            },
+            Line {
+                label: "n·μ(t)".into(),
+                values: profile(&|time| {
+                    settings.channel_count as f64 * dynamic.service.at(time, settings.shift)
+                }),
+            },
+        ];
+
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Профили интенсивностей");
+            ui.label(
+                RichText::new(
+                    "λ(t) — интенсивность входного потока, n·μ(t) — суммарная интенсивность обслуживания.",
+                )
+                .color(MUTED),
+            );
+            draw_chart(
+                ui,
+                &profile_lines,
+                true,
+                "Время смены, мин",
+                "Интенсивность, дет./ч",
+            );
+        });
+
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Очередь в течение смены");
+            ui.label(
+                RichText::new("Ступень показывает, сколько деталей ждут проверки в этот момент.")
+                    .color(MUTED),
+            );
+            draw_chart(
+                ui,
+                &self.dynamic_queue_plot,
+                true,
+                "Время смены, мин",
+                "Деталей в очереди",
+            );
+        });
+    }
 }
 
 impl eframe::App for WarehouseApp {
@@ -636,7 +1349,11 @@ impl eframe::App for WarehouseApp {
                 .id_salt("run_page")
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    self.run_page(ui);
+                    match self.mode {
+                        Mode::Single => self.run_page(ui),
+                        Mode::Series => self.series_page(ui),
+                        Mode::Dynamic => self.dynamic_page(ui),
+                    }
                 });
         });
     }

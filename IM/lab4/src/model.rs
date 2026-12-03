@@ -192,6 +192,139 @@ pub struct Run {
     pub channels: Vec<ChannelStats>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeriesPoint {
+    pub x: f64,
+    pub metrics: Metrics,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Series {
+    pub by_rate: Vec<SeriesPoint>,
+    pub by_service: Vec<SeriesPoint>,
+    pub settings: Settings,
+}
+
+/// Линейный профиль интенсивности от начала к концу смены.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ramp {
+    pub start: f64,
+    pub end: f64,
+}
+
+impl Ramp {
+    pub fn at(self, time: f64, shift: f64) -> f64 {
+        if !(shift > 0.0) {
+            return self.start;
+        }
+        let progress = (time / shift).clamp(0.0, 1.0);
+        self.start + (self.end - self.start) * progress
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dynamic {
+    pub settings: Settings,
+    pub rate: Ramp,
+    pub service: Ramp,
+    pub segments: usize,
+}
+
+impl Dynamic {
+    pub fn validate(&self) -> Result<(), String> {
+        self.settings.validate()?;
+        if !(1..=240).contains(&self.segments) {
+            return Err("Число шагов профиля должно быть от 1 до 240.".into());
+        }
+        if !(self.rate.start.is_finite()
+            && self.rate.end.is_finite()
+            && self.rate.start >= 0.0
+            && self.rate.end >= 0.0)
+        {
+            return Err("Интенсивность входного потока должна быть неотрицательной.".into());
+        }
+        if !(self.service.start.is_finite()
+            && self.service.end.is_finite()
+            && self.service.start > 0.0
+            && self.service.end > 0.0)
+        {
+            return Err("Интенсивность обслуживания должна быть положительной.".into());
+        }
+        let peak = self.rate.start.max(self.rate.end);
+        if peak * (self.settings.shift / 60.0) > MAX_ARRIVALS as f64 {
+            return Err(
+                "Пиковая интенсивность слишком велика для выбранной смены. Ожидается свыше 100 000 деталей."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DynamicRun {
+    pub run: Run,
+    pub dynamic: Dynamic,
+}
+
+/// Прогоняет серию смен, меняя по одному параметру.
+///
+/// В первой серии меняется интенсивность входного потока λ, во второй —
+/// интенсивность обслуживания μ. Остальные параметры берутся из `settings`.
+pub fn sweep(
+    settings: Settings,
+    rates: (f64, f64),
+    services: (f64, f64),
+    points: usize,
+) -> Result<Series, String> {
+    settings.validate()?;
+    if points < 2 {
+        return Err("Число точек на графике должно быть не меньше двух.".into());
+    }
+    if !(rates.0.is_finite() && rates.1.is_finite() && rates.0 >= 0.0 && rates.1 > rates.0) {
+        return Err(
+            "Проверьте диапазон интенсивности λ: минимум от нуля, максимум больше минимума.".into(),
+        );
+    }
+    if !(services.0.is_finite()
+        && services.1.is_finite()
+        && services.0 > 0.0
+        && services.1 > services.0)
+    {
+        return Err("Проверьте диапазон интенсивности μ: значения должны быть положительными, максимум больше минимума.".into());
+    }
+    let multiplier = settings.mean_multiplier();
+    let step = |index: usize| index as f64 / (points - 1) as f64;
+    let mut by_rate = Vec::with_capacity(points);
+    for index in 0..points {
+        let rate = rates.0 + (rates.1 - rates.0) * step(index);
+        let point = Settings { rate, ..settings };
+        let parts = generate(point).map_err(|error| format!("λ = {rate:.2} дет./ч: {error}"))?;
+        let run = simulate(&parts, point, false);
+        by_rate.push(SeriesPoint {
+            x: rate,
+            metrics: run.metrics,
+        });
+    }
+    let mut by_service = Vec::with_capacity(points);
+    for index in 0..points {
+        let service = services.0 + (services.1 - services.0) * step(index);
+        let mean = 60.0 / (service * multiplier);
+        let point = Settings { mean, ..settings };
+        let parts = generate(point).map_err(|error| format!("μ = {service:.2} дет./ч: {error}"))?;
+        let run = simulate(&parts, point, false);
+        by_service.push(SeriesPoint {
+            x: point.service_rate(),
+            metrics: run.metrics,
+        });
+    }
+    Ok(Series {
+        by_rate,
+        by_service,
+        settings,
+    })
+}
+
 pub fn generate(settings: Settings) -> Result<Vec<Part>, String> {
     settings.validate()?;
     if settings.rate == 0.0 {
@@ -232,7 +365,85 @@ fn exponential(rng: &mut StdRng, mean: f64) -> f64 {
     -uniform.ln() * mean
 }
 
+pub fn generate_dynamic(dynamic: &Dynamic) -> Result<Vec<Part>, String> {
+    dynamic.validate()?;
+    let settings = dynamic.settings;
+    let shift = settings.shift;
+    let mut arrivals = StdRng::seed_from_u64(settings.seed);
+    let mut durations = StdRng::seed_from_u64(settings.seed ^ 0xA94D_B621_8AF5_E083);
+    let mut parts = Vec::new();
+    let mut id = 1;
+    let mut push = |time: f64, parts: &mut Vec<Part>, id: &mut usize| -> Result<(), String> {
+        if *id > MAX_ARRIVALS {
+            return Err("За смену поступило свыше 100 000 деталей. Уменьшите нагрузку.".into());
+        }
+        parts.push(Part {
+            id: *id,
+            arrival: time,
+            duration: settings.mean,
+            service_seed: Some(durations.gen()),
+        });
+        *id += 1;
+        Ok(())
+    };
+    for segment in 0..dynamic.segments {
+        let start = shift * segment as f64 / dynamic.segments as f64;
+        let end = shift * (segment + 1) as f64 / dynamic.segments as f64;
+        let rate = dynamic.rate.at((start + end) / 2.0, shift);
+        if rate <= 0.0 {
+            continue;
+        }
+        let interval = 60.0 / rate;
+        let mut time = start;
+        match settings.flow {
+            Flow::Regular => {
+                while time < end {
+                    push(time, &mut parts, &mut id)?;
+                    time += interval;
+                }
+            }
+            Flow::Poisson => loop {
+                time += exponential(&mut arrivals, interval);
+                if time >= end {
+                    break;
+                }
+                push(time, &mut parts, &mut id)?;
+            },
+            Flow::Erlang => loop {
+                time += exponential(&mut arrivals, interval / 2.0)
+                    + exponential(&mut arrivals, interval / 2.0);
+                if time >= end {
+                    break;
+                }
+                push(time, &mut parts, &mut id)?;
+            },
+        }
+    }
+    Ok(parts)
+}
+
+pub fn run_dynamic(dynamic: Dynamic, keep_queue: bool) -> Result<DynamicRun, String> {
+    let parts = generate_dynamic(&dynamic)?;
+    let settings = dynamic.settings;
+    let service = dynamic.service;
+    let shift = settings.shift;
+    let multiplier = settings.mean_multiplier();
+    let run = simulate_with(&parts, settings, keep_queue, &|_part, time| {
+        60.0 / (service.at(time, shift) * multiplier)
+    });
+    Ok(DynamicRun { run, dynamic })
+}
+
 pub fn simulate(parts: &[Part], settings: Settings, keep_queue: bool) -> Run {
+    simulate_with(parts, settings, keep_queue, &|part, _| part.duration)
+}
+
+fn simulate_with(
+    parts: &[Part],
+    settings: Settings,
+    keep_queue: bool,
+    base_mean: &dyn Fn(&Part, f64) -> f64,
+) -> Run {
     let shift = settings.shift;
     let mut records: Vec<_> = parts
         .iter()
@@ -305,7 +516,15 @@ pub fn simulate(parts: &[Part], settings: Settings, keep_queue: bool) -> Run {
                     Discipline::Filo => waiting.pop_back(),
                 };
                 let Some(index) = selected else { break };
-                *slot = Some(start_service(&mut records, index, time, channel, settings));
+                let mean = base_mean(&records[index].part, time);
+                *slot = Some(start_service(
+                    &mut records,
+                    index,
+                    time,
+                    channel,
+                    settings,
+                    mean,
+                ));
                 collect_service(
                     slot.unwrap().1,
                     time,
@@ -318,7 +537,8 @@ pub fn simulate(parts: &[Part], settings: Settings, keep_queue: bool) -> Run {
         }
         if time == arrival {
             if let Some(channel) = active.iter().position(Option::is_none) {
-                let entry = start_service(&mut records, next, time, channel, settings);
+                let mean = base_mean(&records[next].part, time);
+                let entry = start_service(&mut records, next, time, channel, settings, mean);
                 collect_service(
                     entry.1,
                     time,
@@ -385,10 +605,11 @@ fn start_service(
     time: f64,
     channel: usize,
     settings: Settings,
+    base_mean: f64,
 ) -> (usize, f64) {
     let record = &mut records[index];
     let post = settings.channels[channel];
-    let mean = record.part.duration * post.multiplier;
+    let mean = base_mean * post.multiplier;
     let duration = match (
         record.part.service_seed,
         post.mode.unwrap_or(settings.duration),
@@ -612,6 +833,125 @@ mod tests {
         let parts = [part(1, 1.0, 2.0), part(2, 2.0, 2.0), part(3, 3.0, 2.0)];
         let run = simulate(&parts, settings, false);
         assert_eq!((run.metrics.completed, run.metrics.rejected), (2, 1));
+    }
+
+    #[test]
+    fn sweep_varies_one_parameter_per_series() {
+        let settings = Settings {
+            shift: 60.0,
+            capacity: 10,
+            ..Settings::default()
+        };
+        let series = sweep(settings, (0.0, 20.0), (5.0, 25.0), 5).unwrap();
+        assert_eq!(series.by_rate.len(), 5);
+        assert_eq!(series.by_service.len(), 5);
+        assert_eq!(series.by_rate[0].x, 0.0);
+        assert_eq!(series.by_rate[4].x, 20.0);
+        assert!((series.by_service[0].x - 5.0).abs() < 1e-9);
+        assert!((series.by_service[4].x - 25.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sweep_rejects_bad_ranges() {
+        let settings = Settings::default();
+        assert!(sweep(settings, (10.0, 5.0), (5.0, 25.0), 5).is_err());
+        assert!(sweep(settings, (0.0, 20.0), (0.0, 25.0), 5).is_err());
+        assert!(sweep(settings, (0.0, 20.0), (5.0, 25.0), 1).is_err());
+    }
+
+    #[test]
+    fn ramp_interpolates_between_ends() {
+        let ramp = Ramp {
+            start: 10.0,
+            end: 20.0,
+        };
+        assert_eq!(ramp.at(0.0, 100.0), 10.0);
+        assert_eq!(ramp.at(50.0, 100.0), 15.0);
+        assert_eq!(ramp.at(100.0, 100.0), 20.0);
+        assert_eq!(ramp.at(-10.0, 100.0), 10.0);
+        assert_eq!(ramp.at(200.0, 100.0), 20.0);
+    }
+
+    #[test]
+    fn dynamic_run_applies_service_profile() {
+        let settings = Settings {
+            shift: 60.0,
+            capacity: 50,
+            channel_count: 1,
+            flow: Flow::Regular,
+            duration: Duration::Fixed,
+            seed: 1,
+            ..Settings::default()
+        };
+        let dynamic = Dynamic {
+            settings,
+            rate: Ramp {
+                start: 30.0,
+                end: 30.0,
+            },
+            service: Ramp {
+                start: 12.0,
+                end: 24.0,
+            },
+            segments: 6,
+        };
+        let result = run_dynamic(dynamic, true).unwrap();
+        assert!(result.run.metrics.arrived >= 20);
+        let durations: Vec<_> = result
+            .run
+            .records
+            .iter()
+            .filter_map(|record| record.service)
+            .collect();
+        assert!(!durations.is_empty());
+        let shortest = durations.iter().copied().fold(f64::INFINITY, f64::min);
+        let longest = durations.iter().copied().fold(0.0, f64::max);
+        assert!(shortest < 3.0);
+        assert!(longest > 4.0);
+    }
+
+    #[test]
+    fn dynamic_run_changes_arrival_rate() {
+        let settings = Settings {
+            shift: 120.0,
+            capacity: 50,
+            channel_count: 2,
+            flow: Flow::Regular,
+            duration: Duration::Fixed,
+            seed: 1,
+            ..Settings::default()
+        };
+        let dynamic = Dynamic {
+            settings,
+            rate: Ramp {
+                start: 0.0,
+                end: 60.0,
+            },
+            service: Ramp {
+                start: 20.0,
+                end: 20.0,
+            },
+            segments: 12,
+        };
+        let first_half = Dynamic {
+            rate: Ramp {
+                start: 0.0,
+                end: 30.0,
+            },
+            ..dynamic
+        };
+        let second_half = Dynamic {
+            rate: Ramp {
+                start: 30.0,
+                end: 60.0,
+            },
+            ..dynamic
+        };
+        let all = run_dynamic(dynamic, false).unwrap().run.metrics.arrived;
+        let first = run_dynamic(first_half, false).unwrap().run.metrics.arrived;
+        let second = run_dynamic(second_half, false).unwrap().run.metrics.arrived;
+        assert!(first < all);
+        assert!(second > first);
     }
 
     #[test]

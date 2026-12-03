@@ -111,7 +111,7 @@ pub fn draw_chart(ui: &mut Ui, lines: &[Line], steps: bool, x_label: &str, y_lab
     );
     let area = response.rect;
     painter.rect_filled(area, 4, BACKGROUND);
-    if lines.is_empty() {
+    if lines.is_empty() || lines.iter().all(|line| line.values.is_empty()) {
         painter.text(
             area.center(),
             Align2::CENTER_CENTER,
