@@ -93,6 +93,21 @@ impl Settings {
         60.0 / (self.mean * self.mean_multiplier())
     }
 
+    /// Интенсивность обслуживания конкретного поста, деталей в час.
+    pub fn post_service_rate(&self, index: usize) -> f64 {
+        60.0 / (self.mean * self.channels[index].multiplier)
+    }
+
+    /// Доля входного потока, которая в стационарном режиме приходится на пост.
+    ///
+    /// Распределитель отдаёт детали свободным постам, поэтому более быстрый
+    /// пост получает пропорционально большую часть потока:
+    /// `λ_i = λ · μ_i / Σ μ_j`.
+    pub fn post_input_share(&self, index: usize) -> f64 {
+        let weight: f64 = self.posts().iter().map(|post| 1.0 / post.multiplier).sum();
+        (1.0 / self.channels[index].multiplier) / weight
+    }
+
     /// Загрузка системы ρ = λ / (n · μ).
     pub fn load(&self) -> f64 {
         self.rate / (self.channel_count as f64 * self.service_rate())
@@ -196,13 +211,14 @@ pub struct Run {
 pub struct SeriesPoint {
     pub x: f64,
     pub metrics: Metrics,
+    /// Статистические оценки λ_i по постам, деталей в час.
+    pub post_input_rates: Vec<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Series {
     pub by_rate: Vec<SeriesPoint>,
     pub by_service: Vec<SeriesPoint>,
-    pub by_channels: Vec<SeriesPoint>,
     pub settings: Settings,
 }
 
@@ -271,8 +287,7 @@ pub struct DynamicRun {
 /// Прогоняет серию смен, меняя по одному параметру.
 ///
 /// В первой серии меняется интенсивность входного потока λ, во второй —
-/// интенсивность обслуживания μ, в третьей — число каналов n от 1 до 12.
-/// Остальные параметры берутся из `settings`.
+/// интенсивность обслуживания μ. Остальные параметры берутся из `settings`.
 pub fn sweep(
     settings: Settings,
     rates: (f64, f64),
@@ -303,9 +318,15 @@ pub fn sweep(
         let point = Settings { rate, ..settings };
         let parts = generate(point).map_err(|error| format!("λ = {rate:.2} дет./ч: {error}"))?;
         let run = simulate(&parts, point, false);
+        let post_input_rates = run
+            .channels
+            .iter()
+            .map(|channel| channel.estimated_input_rate().unwrap_or(channel.input_rate))
+            .collect();
         by_rate.push(SeriesPoint {
             x: rate,
             metrics: run.metrics,
+            post_input_rates,
         });
     }
     let mut by_service = Vec::with_capacity(points);
@@ -315,32 +336,20 @@ pub fn sweep(
         let point = Settings { mean, ..settings };
         let parts = generate(point).map_err(|error| format!("μ = {service:.2} дет./ч: {error}"))?;
         let run = simulate(&parts, point, false);
+        let post_input_rates = run
+            .channels
+            .iter()
+            .map(|channel| channel.estimated_input_rate().unwrap_or(channel.input_rate))
+            .collect();
         by_service.push(SeriesPoint {
             x: point.service_rate(),
             metrics: run.metrics,
-        });
-    }
-    let mut by_channels = Vec::with_capacity(MAX_CHANNELS);
-    let base_mean = settings.mean * multiplier;
-    for channel_count in 1..=MAX_CHANNELS {
-        let mut point = Settings {
-            channel_count,
-            ..settings
-        };
-        // Средняя интенсивность обслуживания μ остаётся такой же, как в
-        // настройках, даже если у постов разные множители длительности.
-        point.mean = base_mean / point.mean_multiplier();
-        let parts = generate(point).map_err(|error| format!("n = {channel_count}: {error}"))?;
-        let run = simulate(&parts, point, false);
-        by_channels.push(SeriesPoint {
-            x: channel_count as f64,
-            metrics: run.metrics,
+            post_input_rates,
         });
     }
     Ok(Series {
         by_rate,
         by_service,
-        by_channels,
         settings,
     })
 }
@@ -584,17 +593,31 @@ fn simulate_with(
         queue.push((shift, waiting.len() as f64));
     }
     queue_area += waiting.len() as f64 * (shift - last_queue_time);
-    let channels: Vec<_> = channel_services
-        .iter()
-        .zip(&channel_departures)
-        .zip(&busy)
-        .map(|((services, times), busy)| ChannelStats {
-            started: services.len(),
-            completed: times.len(),
-            throughput: times.len() as f64 * 60.0 / shift,
-            utilization: busy / shift,
-            service: describe(services.iter().copied()),
-            output: gaps(times.iter().copied()),
+    let channel_arrivals: Vec<Vec<f64>> = (0..settings.channel_count)
+        .map(|channel| {
+            records
+                .iter()
+                .filter(|record| record.channel == Some(channel + 1))
+                .map(|record| record.part.arrival)
+                .collect()
+        })
+        .collect();
+    let channels: Vec<_> = (0..settings.channel_count)
+        .map(|channel| {
+            let services = &channel_services[channel];
+            let times = &channel_departures[channel];
+            let arrivals = &channel_arrivals[channel];
+            ChannelStats {
+                started: services.len(),
+                completed: times.len(),
+                input_rate: services.len() as f64 * 60.0 / shift,
+                input: gaps(arrivals.iter().copied()),
+                input_curve: running_rate(arrivals, shift),
+                throughput: times.len() as f64 * 60.0 / shift,
+                utilization: busy[channel] / shift,
+                service: describe(services.iter().copied()),
+                output: gaps(times.iter().copied()),
+            }
         })
         .collect();
     let utilization = channels
@@ -677,10 +700,26 @@ pub struct Sample {
 pub struct ChannelStats {
     pub started: usize,
     pub completed: usize,
+    /// Фактическая интенсивность входного потока на пост, деталей в час.
+    pub input_rate: f64,
+    /// Статистика интервалов между приходами деталей, обслуженных постом.
+    pub input: Sample,
+    /// Накопленная статистическая оценка λ_i по времени смены.
+    pub input_curve: Vec<(f64, f64)>,
     pub throughput: f64,
     pub utilization: f64,
     pub service: Sample,
     pub output: Sample,
+}
+
+impl ChannelStats {
+    /// Оценка λ_i по среднему интервалу между приходами: `λ = 60 / t_ср`.
+    pub fn estimated_input_rate(&self) -> Option<f64> {
+        self.input
+            .mean
+            .filter(|&mean| mean > 0.0)
+            .map(|mean| 60.0 / mean)
+    }
 }
 
 fn describe(values: impl Iterator<Item = f64>) -> Sample {
@@ -709,6 +748,36 @@ fn gaps(mut times: impl Iterator<Item = f64>) -> Sample {
         last = time;
         interval
     }))
+}
+
+/// Накопленная оценка интенсивности `N(t) · 60 / t`.
+///
+/// Первые события и начало смены пропускаются, чтобы переходный процесс не
+/// растягивал вертикальную шкалу, а точки прореживаются для графика.
+fn running_rate(times: &[f64], shift: f64) -> Vec<(f64, f64)> {
+    if times.len() < 3 {
+        return Vec::new();
+    }
+    let final_rate = times.len() as f64 * 60.0 / shift;
+    let cap = (final_rate * 4.0).max(1.0);
+    let first_after_warmup = times.partition_point(|&time| time < shift * 0.1);
+    let start = first_after_warmup.max(2).min(times.len() - 1);
+    let stride = ((times.len() - start) / 240).max(1);
+    let mut curve = Vec::with_capacity((times.len() - start) / stride + 2);
+    for (index, &time) in times.iter().enumerate().skip(start) {
+        if time > 0.0 && ((index - start) % stride == 0 || index + 1 == times.len()) {
+            let rate = (index + 1) as f64 * 60.0 / time;
+            if rate <= cap {
+                curve.push((time, rate));
+            }
+        }
+    }
+    if let Some(&last) = times.last() {
+        if shift > 0.0 && last < shift {
+            curve.push((shift, final_rate));
+        }
+    }
+    curve
 }
 
 fn measure(
@@ -865,31 +934,95 @@ mod tests {
         let series = sweep(settings, (0.0, 20.0), (5.0, 25.0), 5).unwrap();
         assert_eq!(series.by_rate.len(), 5);
         assert_eq!(series.by_service.len(), 5);
-        assert_eq!(series.by_channels.len(), MAX_CHANNELS);
         assert_eq!(series.by_rate[0].x, 0.0);
         assert_eq!(series.by_rate[4].x, 20.0);
         assert!((series.by_service[0].x - 5.0).abs() < 1e-9);
         assert!((series.by_service[4].x - 25.0).abs() < 1e-9);
-        assert_eq!(series.by_channels[0].x, 1.0);
-        assert_eq!(series.by_channels[11].x, MAX_CHANNELS as f64);
     }
 
     #[test]
-    fn sweep_channels_changes_throughput() {
+    fn sweep_collects_input_rate_for_each_post() {
         let settings = Settings {
+            shift: 600.0,
+            capacity: 50,
+            channel_count: 3,
             rate: 30.0,
-            shift: 60.0,
-            capacity: 0,
-            flow: Flow::Regular,
-            duration: Duration::Fixed,
-            mean: 4.0,
-            seed: 1,
+            seed: 5,
             ..Settings::default()
         };
-        let series = sweep(settings, (10.0, 20.0), (5.0, 25.0), 3).unwrap();
-        let single = series.by_channels[0].metrics.completed;
-        let parallel = series.by_channels[MAX_CHANNELS - 1].metrics.completed;
-        assert!(parallel > single);
+        let series = sweep(settings, (10.0, 30.0), (5.0, 25.0), 4).unwrap();
+        assert!(series
+            .by_rate
+            .iter()
+            .all(|point| point.post_input_rates.len() == 3));
+        assert!(series
+            .by_rate
+            .iter()
+            .flat_map(|point| &point.post_input_rates)
+            .all(|rate| rate.is_finite() && *rate >= 0.0));
+    }
+
+    #[test]
+    fn post_input_share_is_proportional_to_service_rate() {
+        let mut settings = Settings {
+            channel_count: 2,
+            ..Settings::default()
+        };
+        settings.channels[1].multiplier = 2.0;
+        assert!((settings.post_input_share(0) - 2.0 / 3.0).abs() < 1e-12);
+        assert!((settings.post_input_share(1) - 1.0 / 3.0).abs() < 1e-12);
+        assert!((settings.post_input_share(0) + settings.post_input_share(1) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn channel_input_rate_counts_started_parts() {
+        let settings = Settings {
+            shift: 600.0,
+            capacity: 50,
+            channel_count: 2,
+            ..Settings::default()
+        };
+        let parts = generate(settings).unwrap();
+        let run = simulate(&parts, settings, false);
+        for channel in &run.channels {
+            assert!(
+                (channel.input_rate - channel.started as f64 * 60.0 / settings.shift).abs() < 1e-9
+            );
+            assert!(channel.input_rate >= channel.throughput);
+            assert_eq!(channel.input.count + 1, channel.started);
+            if let Some(rate) = channel.estimated_input_rate() {
+                assert!(rate.is_finite() && rate > 0.0);
+            }
+            if let Some(&(time, rate)) = channel.input_curve.last() {
+                assert!((time - settings.shift).abs() < 1e-9);
+                assert!((rate - channel.input_rate).abs() < 1e-9);
+            }
+        }
+        let total_input: f64 = run.channels.iter().map(|channel| channel.input_rate).sum();
+        assert!(total_input <= run.metrics.input_rate + 1e-9);
+    }
+
+    #[test]
+    fn statistical_input_estimate_approaches_count_rate() {
+        let settings = Settings {
+            shift: 1440.0,
+            capacity: 50,
+            channel_count: 2,
+            rate: 20.0,
+            mean: 4.0,
+            seed: 7,
+            ..Settings::default()
+        };
+        let parts = generate(settings).unwrap();
+        let run = simulate(&parts, settings, false);
+        for channel in &run.channels {
+            let estimate = channel.estimated_input_rate().unwrap();
+            assert!(
+                (estimate - channel.input_rate).abs() < channel.input_rate * 0.2,
+                "estimate = {estimate}, count rate = {}",
+                channel.input_rate
+            );
+        }
     }
 
     #[test]

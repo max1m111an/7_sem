@@ -592,7 +592,7 @@ impl WarehouseApp {
                             ui.label(RichText::new("Серия экспериментов").strong());
                             ui.label(
                                 RichText::new(
-                                    "На графике по λ фиксируется текущая интенсивность обслуживания, на графике по μ — текущая λ. График по числу каналов перебирает n от 1 до 12.",
+                                    "На графике по λ фиксируется текущая интенсивность обслуживания, на графике по μ — текущая λ. Статистическая оценка λ по постам выводится на странице одиночного прогона.",
                                 )
                                 .small()
                                 .color(MUTED),
@@ -794,6 +794,121 @@ impl WarehouseApp {
         });
 
         ui.add_space(6.0);
+        ui.heading("Статистическое определение λ по постам");
+        ui.label(
+            RichText::new(
+                "Для каждого поста берутся моменты прихода обслуженных им деталей. Средний интервал t_ср даёт оценку λ_i = 60 / t_ср, а график показывает, как накопленная оценка N_i(t) · 60 / t сходится к установившемуся значению.",
+            )
+            .color(MUTED),
+        );
+
+        let input_lines: Vec<Line> = run
+            .channels
+            .iter()
+            .enumerate()
+            .filter(|(_, channel)| !channel.input_curve.is_empty())
+            .map(|(index, channel)| Line {
+                label: format!(
+                    "Пост {}: λ ≈ {}",
+                    index + 1,
+                    display(channel.estimated_input_rate())
+                ),
+                values: channel.input_curve.clone(),
+            })
+            .collect();
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            draw_chart(
+                ui,
+                &input_lines,
+                false,
+                "Время смены, мин",
+                "Оценка λ_i = N_i(t) · 60 / t, дет./ч",
+            );
+        });
+
+        let estimate_lines = [
+            Line {
+                label: "λ стат.".into(),
+                values: run
+                    .channels
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, channel)| {
+                        channel
+                            .estimated_input_rate()
+                            .map(|value| ((index + 1) as f64, value))
+                    })
+                    .collect(),
+            },
+            Line {
+                label: "λ расч.".into(),
+                values: (0..run.channels.len())
+                    .map(|index| {
+                        (
+                            (index + 1) as f64,
+                            settings.rate * settings.post_input_share(index),
+                        )
+                    })
+                    .collect(),
+            },
+        ];
+        ui.label(
+            RichText::new(
+                "Сопоставление статистической оценки λ_i^стат со средней расчётной долей потока λ_i^расч.",
+            )
+            .color(MUTED),
+        );
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            draw_chart(ui, &estimate_lines, false, "Номер поста", "λ_i, дет./ч");
+        });
+
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Grid::new("post_flow")
+                .num_columns(10)
+                .striped(true)
+                .spacing([14.0, 5.0])
+                .show(ui, |ui| {
+                    for heading in [
+                        "Пост",
+                        "Множитель",
+                        "μ_i, дет./ч",
+                        "N_i",
+                        "t_ср, мин",
+                        "CV",
+                        "λ стат., дет./ч",
+                        "λ расч., дет./ч",
+                        "Выпуск, дет./ч",
+                        "Загрузка, %",
+                    ] {
+                        ui.label(RichText::new(heading).small().color(MUTED));
+                    }
+                    ui.end_row();
+                    for (index, channel) in run.channels.iter().enumerate() {
+                        ui.label(format!("№{}", index + 1));
+                        ui.label(format_number(settings.channels[index].multiplier));
+                        ui.label(format_number(settings.post_service_rate(index)));
+                        ui.label(channel.started.to_string());
+                        ui.label(channel.input.mean.map_or_else(|| "—".into(), format_number));
+                        ui.label(channel.input.cv.map_or_else(|| "—".into(), format_number));
+                        ui.label(
+                            RichText::new(display(channel.estimated_input_rate()))
+                                .strong()
+                                .color(AMBER),
+                        );
+                        ui.label(format_number(
+                            settings.rate * settings.post_input_share(index),
+                        ));
+                        ui.label(format_number(channel.throughput));
+                        ui.label(format_number(channel.utilization * 100.0));
+                        ui.end_row();
+                    }
+                });
+        });
+
+        ui.add_space(6.0);
         ui.heading("Очередь и ожидание");
         ui.label(
             RichText::new("Как общая очередь и загрузка постов влияют на ожидание.").color(MUTED),
@@ -949,9 +1064,8 @@ impl WarehouseApp {
             ui.heading("Серия экспериментов");
             ui.label(
                 RichText::new(format!(
-                    "Графики по λ и μ построены по {} прогонам смены, график по числу каналов — по {} прогонам. Меняется только один параметр, остальные фиксированы.",
+                    "Графики построены по {} прогонам смены. В серии по λ меняется только λ, в серии по μ — только μ, остальные параметры фиксированы.",
                     series.by_rate.len(),
-                    series.by_channels.len()
                 ))
                 .color(MUTED),
             );
@@ -1019,14 +1133,21 @@ impl WarehouseApp {
                 .filter_map(|point| metric.value(&point.metrics).map(|value| (point.x, value)))
                 .collect(),
         }];
-        let channel_lines = [Line {
-            label: String::new(),
-            values: series
-                .by_channels
-                .iter()
-                .filter_map(|point| metric.value(&point.metrics).map(|value| (point.x, value)))
-                .collect(),
-        }];
+        let post_input_lines: Vec<Line> = (0..settings.channel_count)
+            .map(|index| Line {
+                label: format!("Пост {}", index + 1),
+                values: series
+                    .by_rate
+                    .iter()
+                    .filter_map(|point| {
+                        point
+                            .post_input_rates
+                            .get(index)
+                            .map(|&value| (point.x, value))
+                    })
+                    .collect(),
+            })
+            .collect();
 
         ui.add_space(4.0);
         ui.heading("Зависимость от интенсивности входного потока");
@@ -1069,13 +1190,11 @@ impl WarehouseApp {
         });
 
         ui.add_space(4.0);
-        ui.heading("Зависимость от числа каналов");
+        ui.heading("Входной поток постов в зависимости от общего λ");
         ui.label(
             RichText::new(format!(
-                "По оси X — n, каналов обслуживания. Перебираются значения от 1 до {}; λ = {} дет./ч и средняя μ = {} дет./ч, а также остальные параметры фиксированы.",
-                MAX_CHANNELS,
-                format_number(settings.rate),
-                format_number(service_rate),
+                "По оси X — общий входной поток λ, дет./ч. По оси Y — статистическая оценка входного потока λ_i на каждый пост. Число постов n = {} задаётся в настройках; каждая кривая соответствует одному посту. При одинаковых постах и ρ < 1 выполняется λ_i ≈ λ / n, при разных множителях более быстрый пост получает большую долю потока. При перегрузке кривые выходят на plateau, ограниченный возможностями постов.",
+                settings.channel_count
             ))
             .color(MUTED),
         );
@@ -1083,10 +1202,10 @@ impl WarehouseApp {
             ui.set_width(ui.available_width());
             draw_chart(
                 ui,
-                &channel_lines,
+                &post_input_lines,
                 false,
-                "Число каналов обслуживания n, шт",
-                &format!("{}, {}", metric.label(), metric.unit()),
+                "Общий входной поток λ, дет./ч",
+                "Входной поток поста λ_i, дет./ч",
             );
         });
     }
