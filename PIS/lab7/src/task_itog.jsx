@@ -1,4 +1,4 @@
-import { AccountMenu, AuthPage, AuthProvider, useUser, writeOptions } from "./Auth.jsx";
+import { AccountMenu, AuthPage, AuthProvider, useUser, writeOptions } from "./components/Auth.jsx";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import Header from "./components/Header.jsx";
